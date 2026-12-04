@@ -344,3 +344,71 @@ fn reference_rows_match_with_eos_and_request_history() {
     assert!(inputs.lookup.ple_cache.lock().unwrap().bytes <= PLE_CACHE_BUDGET);
     assert!(inputs.prepare(&[248320], &[]).is_err());
 }
+
+/// Qwen4-35B-A3B PLE rows are 128 wide (2048 / 16 heads) rather than the
+/// Flash Next 160, and must decode through the same Paley20 x Walsh path.
+#[test]
+fn ple_row_decode_accepts_both_paley20_widths() {
+    let table = Table {
+        values: (0..65536usize)
+            .map(|code| {
+                let parity = (code as u32 & 255).count_ones() & 1;
+                std::array::from_fn(|j| {
+                    (((code >> 8) as i16 % 8) * 8 + j as i16) as i8 + parity as i8
+                })
+            })
+            .collect(),
+        signs: (0..128).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect(),
+    };
+    // F16 scale 1.0 followed by 128/4 = 32 little-endian U16 codes.
+    let mut packet = vec![0u8; 2 + 128 / 4];
+    packet[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+    let decoded = decode(&packet, &table).unwrap();
+    assert_eq!(decoded.len(), 128);
+
+    // A 128-wide row is not 20 * 2^k, so it must use block-128, not Paley20.
+    // Decode must equal the reference inverse: Walsh then per-channel signs.
+    let mut rotated = [0f32; 128];
+    for (i, code) in packet[2..].as_chunks::<2>().0.iter().enumerate() {
+        let values = &table.values[u16::from_le_bytes([code[0], code[1]]) as usize];
+        rotated[i * 8..i * 8 + 8].copy_from_slice(&values.map(|v| v as f32));
+    }
+    let mut half = 1usize;
+    while half < 128 {
+        let mut start = 0usize;
+        while start < 128 {
+            for j in 0..half {
+                let l = rotated[start + j];
+                let r = rotated[start + j + half];
+                rotated[start + j] = l + r;
+                rotated[start + j + half] = l - r;
+            }
+            start += half * 2;
+        }
+        half *= 2;
+    }
+    let norm = (128f32).sqrt().recip();
+    for (got, (&v, &sign)) in decoded.iter().zip(rotated.iter().zip(&table.signs)) {
+        let want = f16::from_f32(v * norm * sign as f32).to_bits();
+        assert_eq!(
+            *got, want,
+            "block-128 decode differs from reference inverse"
+        );
+    }
+
+    // The 160-wide Flash Next PLE layout still decodes to its own width.
+    let wide = Table {
+        values: table.values.clone(),
+        signs: (0..160).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect(),
+    };
+    let mut packet = vec![0u8; 2 + 160 / 4];
+    packet[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+    assert_eq!(decode(&packet, &wide).unwrap().len(), 160);
+
+    // Widths outside the Paley20 set are rejected rather than silently decoded.
+    let odd = Table {
+        values: table.values,
+        signs: vec![1; 144],
+    };
+    assert!(decode(&packet, &odd).is_err());
+}

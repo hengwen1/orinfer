@@ -172,7 +172,14 @@ def check_piece(path, record, source):
     elif kind == "int8-row":
         wanted = {"weight": ("I8", [count, shape[1]]), "scale": ("F16", [count])}
     elif kind == "e8p-embedding":
-        wanted = {"rows": ("U8", [count, 42]), "table": ("I8", [256, 8]), "signs": ("I8", [160])}
+        # Row packet is F16 scale + width/4 U16 codes; the sign vector length is
+        # the source row width (160 for Flash Next, 128 for Qwen4-35B-A3B).
+        width = shape[1]
+        wanted = {
+            "rows": ("U8", [count, 2 + width // 4]),
+            "table": ("I8", [256, 8]),
+            "signs": ("I8", [width]),
+        }
     else:
         wanted = {name: (info["dtype"], shape)}
         if payload_hash(path) != record["source_range_sha256"]:

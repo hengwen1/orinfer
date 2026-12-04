@@ -670,7 +670,7 @@ impl Lookup {
         for book in &assets.books {
             let width = book.signs.len();
             if book.table.len() != 2048
-                || !matches!(width, 160 | 2560)
+                || !matches!(width, 128 | 160 | 2560)
                 || book.signs.iter().any(|s| !matches!(s, -1 | 1))
                 || book
                     .table
@@ -706,7 +706,8 @@ impl Lookup {
                         (Some(book), None) => {
                             tables.get(book).is_none_or(|b| b.signs.len() != width)
                         }
-                        (None, Some(_)) => width != 2560,
+                        // INT8-row embedding widths are checkpoint dimensions.
+                        (None, Some(_)) => !matches!(width, 2048 | 2560),
                         _ => true,
                     }
                 {
@@ -751,8 +752,26 @@ impl Lookup {
             }
             Ok(out)
         };
-        let embedding = load(&assets.embedding, 2560)?;
-        let ple = load(&assets.ple, 160)?;
+        // Widths come from the published CPU assets, not from the adapter name:
+        // Flash Next uses a 2560-wide embedding and 160-wide PLE rows, while
+        // Qwen4-35B-A3B uses 2048 and 128.
+        let book_width = |parts: &[Part]| -> usize {
+            parts
+                .first()
+                .and_then(|p| p.book)
+                .and_then(|book| tables.get(book))
+                .map_or(0, |b| b.signs.len())
+        };
+        let embedding_width = match book_width(&assets.embedding) {
+            0 => 2048,
+            width => width,
+        };
+        let ple_width = book_width(&assets.ple);
+        if !matches!(embedding_width, 2048 | 2560) || !matches!(ple_width, 128 | 160) {
+            return Err("Unsupported CPU embedding/PLE width".into());
+        }
+        let embedding = load(&assets.embedding, embedding_width)?;
+        let ple = load(&assets.ple, ple_width)?;
         if embedding.last().map(|p| p.first + p.rows) != Some(assets.vocab) {
             return Err("Embedding vocabulary mismatch".into());
         }
@@ -1218,12 +1237,62 @@ fn int8_row_to_f16_neon(packet: &[u8], scale: f32) -> Vec<u16> {
 }
 
 fn decode(packet: &[u8], table: &Table) -> Result<Vec<u16>> {
+    // Paley20 x Walsh widths are 20 * 2^k. PLE rows are 160 (Flash Next,
+    // H=2560) or 128 (Qwen4-35B-A3B, H=2048); embedding rows are 2560.
+    // Paley20 x Walsh covers widths 20 * 2^k (160, 2560). A 128-wide PLE row
+    // (Qwen4-35B-A3B) is not a multiple of 20, so it uses the block-128
+    // Hadamard instead.
     match table.signs.len() {
+        128 => decode_block128(packet, table),
         160 => decode_fixed::<160, 8>(packet, table),
         2560 => decode_fixed::<2560, 128>(packet, table),
         _ => Err("Invalid E8P row width".into()),
     }
 }
+/// 128-wide rows use a signed block-128 Hadamard rather than Paley20 x Walsh.
+/// The inverse applies the 7-stage Walsh transform then the per-channel signs.
+fn decode_block128(packet: &[u8], table: &Table) -> Result<Vec<u16>> {
+    if table.signs.len() != 128 {
+        return Err("Invalid block-128 row width".into());
+    }
+    let scale = f16::from_bits(u16::from_le_bytes([packet[0], packet[1]])).to_f32();
+    if !scale.is_finite() || scale <= 0. {
+        return Err("Invalid E8P row scale".into());
+    }
+    if packet.len() != 2 + 128 / 4 {
+        return Err("Invalid block-128 packet extent".into());
+    }
+    let mut rotated = [0f32; 128];
+    for (i, code) in packet[2..].as_chunks::<2>().0.iter().enumerate() {
+        let values = &table.values[u16::from_le_bytes([code[0], code[1]]) as usize];
+        let base = i * 8;
+        for j in 0..8 {
+            rotated[base + j] = values[j] as f32 * scale;
+        }
+    }
+    // Walsh-Hadamard over 128 lanes, matching the encoder's stage order.
+    let mut half = 1usize;
+    while half < 128 {
+        let mut start = 0usize;
+        while start < 128 {
+            for j in 0..half {
+                let left = rotated[start + j];
+                let right = rotated[start + j + half];
+                rotated[start + j] = left + right;
+                rotated[start + j + half] = left - right;
+            }
+            start += half * 2;
+        }
+        half *= 2;
+    }
+    let norm = (128f32).sqrt().recip();
+    Ok(rotated
+        .iter()
+        .zip(&table.signs)
+        .map(|(&v, &sign)| f16::from_f32(v * norm * sign as f32).to_bits())
+        .collect())
+}
+
 fn decode_fixed<const WIDTH: usize, const COLS: usize>(
     packet: &[u8],
     table: &Table,

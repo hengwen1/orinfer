@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from orinfer_build.quantization.flash_next_aux import convert, int8_rows, policy, prefetch
+from orinfer_build.quantization.flash_next_aux import convert, int8_rows, policy, prefetch, tasks
 from orinfer_build.quantization.e8p import basis
 from orinfer_build.quantization.flash_next import equivalent
 from orinfer_build.weights.safetensors_source import Source
@@ -201,6 +201,68 @@ class AuxiliaryQuantizationTests(unittest.TestCase):
             self.assertEqual(
                 convert(source, output, None, source_contract="test", seed=20261002), first
             )
+
+    def test_ple_rows_choose_rotation_from_their_width(self):
+        """160-wide Flash Next rows use Paley20 x Walsh; 128-wide Qwen4-35B-A3B
+        rows are not a multiple of 20 and must use block-128."""
+        seen = []
+
+        class Encoder:
+            table = basis()
+
+            def fit_arrays(self, raw, signs, *, rotation):
+                width = raw.shape[1]
+                if width % 20:
+                    assert rotation == "block128", (width, rotation)
+                else:
+                    assert rotation == "full", (width, rotation)
+                seen.append((width, rotation))
+                return np.zeros((len(raw), width // 8), np.uint16), np.ones(len(raw), np.float16)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = [
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+            ]
+            shapes = [(2, 128), (2, 160)]
+            header = {}
+            payload = bytearray()
+            for name, shape in zip(names, shapes, strict=True):
+                value = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) / 64 - 0.5
+                raw = (value.view(np.uint32) >> 16).astype("<u2").tobytes()
+                first = len(payload)
+                payload.extend(raw)
+                header[name] = {
+                    "dtype": "BF16",
+                    "shape": list(shape),
+                    "data_offsets": [first, len(payload)],
+                }
+            encoded = json.dumps(header).encode()
+            (root / "source.safetensors").write_bytes(
+                struct.pack("<Q", len(encoded)) + encoded + payload
+            )
+            index = root / "index.json"
+            index.write_text(json.dumps({"weight_map": dict.fromkeys(names, "source.safetensors")}))
+            source = Source(index, directory=root)
+            output = root / "converted"
+            output.mkdir()
+            result = convert(source, output, Encoder(), source_contract="test", seed=20261002)
+            self.assertTrue(result["complete"])
+            self.assertEqual(seen, [(128, "block128"), (160, "full")])
+
+    def test_unrepresentable_ple_width_is_rejected(self):
+        name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+
+        class Source:
+            def __init__(self):
+                self.weight_map = {name: "x.safetensors"}
+
+            def tensor(self, name):
+                return "x.safetensors", 0, {"shape": [2, 144], "dtype": "BF16"}
+
+        with self.assertRaises(ValueError):
+            tasks(Source())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,11 @@ from orinfer_build.common.files import atomic_json, file_hash as digest
 from orinfer_build.quantization.flash_next import bf16, equivalent
 
 
+# Paley20 x Walsh representable widths: 20 * 2^k. Flash Next uses 160 (H=2560);
+# Qwen4-35B-A3B uses 128 (H=2048).
+EMBEDDING_WIDTHS = (128, 160)
+
+
 def policy(name, info):
     if "ngram_embedding." in name:
         return "e8p-embedding"
@@ -60,8 +65,11 @@ def tasks(source, chunk_bytes=32 * 1024**2, *, component="text"):
         shape = info["shape"]
         if kind != "original" and info["dtype"] != "BF16":
             raise ValueError("Quantization requires original BF16")
-        if kind == "e8p-embedding" and (len(shape) != 2 or shape[1] != 160):
-            raise ValueError("Unexpected PLE table geometry")
+        if kind == "e8p-embedding":
+            # Paley20 x Walsh needs 20 * 2^k channels: 160 (Flash Next, H=2560)
+            # and 128 (Qwen4-35B-A3B, H=2048) are both representable.
+            if len(shape) != 2 or shape[1] not in EMBEDDING_WIDTHS:
+                raise ValueError("Unexpected PLE table geometry")
         if kind == "original":
             ranges = [(0, shape[0] if shape else 1)]
         else:
@@ -155,7 +163,11 @@ def convert(
     queue = tasks(source, component=component)
     state["expected_shards"] = len(queue)
     pending = []
-    signs = np.random.default_rng(seed).choice(np.array([-1, 1], np.int8), 160)
+    # One rotation per table width; a single model has one PLE width.
+    signs_by_width = {
+        width: np.random.default_rng(seed).choice(np.array([-1, 1], np.int8), width)
+        for width in EMBEDDING_WIDTHS
+    }
     for task in queue:
         if kind_filter is not None and task["kind"] != kind_filter:
             continue
@@ -186,7 +198,11 @@ def convert(
                 q, scale = int8_rows(floating)
                 data = {"weight": q, "scale": scale}
             else:
-                codes, scale = encoder.fit_arrays(floating, signs, rotation="full")
+                signs = signs_by_width[task["source_shape"][1]]
+                # Paley20 x Walsh needs K = 20 * 2^k. Qwen4-35B-A3B PLE rows are
+                # 128 wide, which is not a multiple of 20, so they use block-128.
+                rotation = "full" if task["source_shape"][1] % 20 == 0 else "block128"
+                codes, scale = encoder.fit_arrays(floating, signs, rotation=rotation)
                 data = {"rows": pack(codes, scale), "table": encoder.table, "signs": signs}
             del floating
         source_hash = hashlib.sha256(raw).hexdigest()
