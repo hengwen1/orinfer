@@ -18,8 +18,8 @@
     "tools/build/jetson_wheels.json": "435e70191f25563446812566da873e69200bd0471958b0adaa021026fc5ab4b4",
     "tools/environments/ascend/Dockerfile": "bd7f5808824f17306b0bfc3752bd658610fce22126aa8ee151c44952a131b5ca",
     "tools/environments/ascend/run.sh": "7224e8691b1c9ea554b5ff1f8c804199b041704161fcc690879b7ed498fff37c",
-    "tools/environments/cuda/pyproject.toml": "a911e37bca10b378a1127610475f0951f7456080c12089e6227ca33739d5cea9",
-    "tools/environments/cuda/uv.lock": "120012056eb5c8dd0cd250a107391772a5dc98695eac65ca1e2c750032e30a06",
+    "tools/environments/cuda/pyproject.toml": "48102ede097fff604028f8c1c4dc6d365dff44f6f8be01cd3182866f0eaf17fc",
+    "tools/environments/cuda/uv.lock": "143fb8dd0c9d87b1730747d2583d129e76b750ba26d8361819481b9f79de5f23",
     "uv.lock": "ea1f2af6e4b2118ef7fb7a998a26b29e4541d89fd510f774ea564d9a4fafbb78"
   },
   "releases": {
@@ -1527,17 +1527,25 @@
       "published": "2026-11-18T10:27:18.820726Z",
       "url": "https://pypi.org/pypi/cloudpickle/3.1.3/json"
     },
-    "tools/environments/cuda/uv.lock/cuda-bindings@12.9.11": {
-      "published": "2026-11-20T16:52:28.367965Z",
-      "url": "https://pypi.org/pypi/cuda-bindings/12.9.11/json"
+    "tools/environments/cuda/uv.lock/cuda-bindings@13.5.0": {
+      "published": "2026-11-05T12:06:03.542665Z",
+      "url": "https://pypi.org/pypi/cuda-bindings/13.5.0/json"
+    },
+    "tools/environments/cuda/uv.lock/cuda-core@1.2.2": {
+      "published": "2026-10-16T13:58:48.968317Z",
+      "url": "https://pypi.org/pypi/cuda-core/1.2.2/json"
     },
     "tools/environments/cuda/uv.lock/cuda-pathfinder@1.9.1": {
       "published": "2026-11-19T04:26:29.241886Z",
       "url": "https://pypi.org/pypi/cuda-pathfinder/1.9.1/json"
     },
-    "tools/environments/cuda/uv.lock/cuda-python@12.9.11": {
-      "published": "2026-11-20T17:17:20.513813Z",
-      "url": "https://pypi.org/pypi/cuda-python/12.9.11/json"
+    "tools/environments/cuda/uv.lock/cuda-python@13.5.0": {
+      "published": "2026-11-05T12:17:47.465363Z",
+      "url": "https://pypi.org/pypi/cuda-python/13.5.0/json"
+    },
+    "tools/environments/cuda/uv.lock/cuda-toolkit@13.2.2": {
+      "published": "2026-07-16T10:13:01.070727Z",
+      "url": "https://pypi.org/pypi/cuda-toolkit/13.2.2/json"
     },
     "tools/environments/cuda/uv.lock/filelock@4.3.1": {
       "published": "2026-11-23T18:01:13.656463Z",
@@ -1603,9 +1611,65 @@
       "published": "2026-11-15T21:32:28.607313Z",
       "url": "https://pypi.org/pypi/numpy/2.5.5/json"
     },
-    "tools/environments/cuda/uv.lock/nvidia-nccl-cu12@2.32.6": {
-      "published": "2026-11-11T04:22:49.917903Z",
-      "url": "https://pypi.org/pypi/nvidia-nccl-cu12/2.32.6/json"
+    "tools/environments/cuda/uv.lock/nvidia-cublas@13.4.1.3": {
+      "published": "2026-07-16T09:45:07.751855Z",
+      "url": "https://pypi.org/pypi/nvidia-cublas/13.4.1.3/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cuda-cccl@13.3.5.0.6": {
+      "published": "2026-11-04T23:21:46.803873Z",
+      "url": "https://pypi.org/pypi/nvidia-cuda-cccl/13.3.5.0.6/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cuda-cupti@13.2.86": {
+      "published": "2026-07-16T09:35:34.643256Z",
+      "url": "https://pypi.org/pypi/nvidia-cuda-cupti/13.2.86/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cuda-nvrtc@13.2.86": {
+      "published": "2026-07-16T09:39:59.909415Z",
+      "url": "https://pypi.org/pypi/nvidia-cuda-nvrtc/13.2.86/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cuda-runtime@13.2.86": {
+      "published": "2026-07-16T09:33:00.116596Z",
+      "url": "https://pypi.org/pypi/nvidia-cuda-runtime/13.2.86/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cudnn-cu13@9.26.0.51": {
+      "published": "2026-09-10T16:45:39.945201Z",
+      "url": "https://pypi.org/pypi/nvidia-cudnn-cu13/9.26.0.51/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cufft@12.2.0.57": {
+      "published": "2026-07-16T09:47:08.760945Z",
+      "url": "https://pypi.org/pypi/nvidia-cufft/12.2.0.57/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cufile@1.17.1.22": {
+      "published": "2026-04-13T09:52:40.142609Z",
+      "url": "https://pypi.org/pypi/nvidia-cufile/1.17.1.22/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cusolver@12.2.0.11": {
+      "published": "2026-07-16T09:50:16.355020Z",
+      "url": "https://pypi.org/pypi/nvidia-cusolver/12.2.0.11/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cusparse@12.7.10.12": {
+      "published": "2026-07-16T09:51:37.058638Z",
+      "url": "https://pypi.org/pypi/nvidia-cusparse/12.7.10.12/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-cusparselt-cu13@0.8.1": {
+      "published": "2025-09-05T18:49:51.289924Z",
+      "url": "https://pypi.org/pypi/nvidia-cusparselt-cu13/0.8.1/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-nccl-cu13@2.30.7": {
+      "published": "2026-06-09T03:23:15.633676Z",
+      "url": "https://pypi.org/pypi/nvidia-nccl-cu13/2.30.7/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-nvjitlink@13.5.37": {
+      "published": "2026-11-04T23:33:22.854137Z",
+      "url": "https://pypi.org/pypi/nvidia-nvjitlink/13.5.37/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-nvshmem-cu13@3.7.2": {
+      "published": "2026-07-17T19:24:15.404755Z",
+      "url": "https://pypi.org/pypi/nvidia-nvshmem-cu13/3.7.2/json"
+    },
+    "tools/environments/cuda/uv.lock/nvidia-nvtx@13.2.86": {
+      "published": "2026-07-16T09:40:53.791661Z",
+      "url": "https://pypi.org/pypi/nvidia-nvtx/13.2.86/json"
     },
     "tools/environments/cuda/uv.lock/packaging@26.4": {
       "published": "2026-11-23T21:44:11.152574Z",
@@ -1671,13 +1735,13 @@
       "published": "2026-01-12T11:25:08.484157Z",
       "url": "https://pypi.org/pypi/torch-c-dlpack-ext/0.1.5/json"
     },
-    "tools/environments/cuda/uv.lock/torch@2.14.1+orinfer1": {
-      "published": "2026-10-22T03:38:18Z",
-      "url": "https://api.github.com/repos/iMMIQ/pytorch/releases/tags/jetson-v2.14.1-orinfer1-cu126-cp312-sm87"
+    "tools/environments/cuda/uv.lock/torch@2.15.0": {
+      "published": "2026-10-28T15:17:27.418198Z",
+      "url": "https://pypi.org/pypi/torch/2.15.0/json"
     },
-    "tools/environments/cuda/uv.lock/torchvision@0.29.1+orinfer1": {
-      "published": "2026-10-22T03:38:18Z",
-      "url": "https://api.github.com/repos/iMMIQ/pytorch/releases/tags/jetson-v2.14.1-orinfer1-cu126-cp312-sm87"
+    "tools/environments/cuda/uv.lock/torchvision@0.29.2": {
+      "published": "2026-10-28T15:21:33.018263Z",
+      "url": "https://pypi.org/pypi/torchvision/0.29.2/json"
     },
     "tools/environments/cuda/uv.lock/tqdm@4.70.1": {
       "published": "2026-09-11T07:25:16.601180Z",
@@ -1686,6 +1750,10 @@
     "tools/environments/cuda/uv.lock/transformers@5.24.1": {
       "published": "2026-11-24T16:11:46.481323Z",
       "url": "https://pypi.org/pypi/transformers/5.24.1/json"
+    },
+    "tools/environments/cuda/uv.lock/triton@3.9.0": {
+      "published": "2026-10-27T18:39:01.187015Z",
+      "url": "https://pypi.org/pypi/triton/3.9.0/json"
     },
     "tools/environments/cuda/uv.lock/truststore@0.10.5": {
       "published": "2026-10-12T22:27:31.808128Z",

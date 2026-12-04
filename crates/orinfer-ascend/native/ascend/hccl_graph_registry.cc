@@ -3,24 +3,29 @@
 // own unchanged native registry; native IDs, callbacks and cleanup stay native.
 #include "hccl_graph_registry_abi.h"
 #include <atomic>
+#include <cstddef>
+#include <cstdlib>
 #include <dlfcn.h>
+#include <new>
+#include <pthread.h>
 
 namespace {
 using GetDevice = int (*)(int*);
 std::atomic<GetDevice> device_query{nullptr};
 std::atomic<int> failure{0};
 
-struct Registries {
-    std::mutex mutex;
-    std::unordered_map<int, hccl::AclgraphCallback*> devices;
+struct Entry {
+    int device;
+    hccl::AclgraphCallback* instance;
+    Entry* next;
 };
 // Process-lifetime, just like the vendor singleton. The installed HCOMM methods
 // remove graph/communicator entries; these small registry owners remain loaded
 // across ACL initialization cycles and cannot outlive their native code.
-Registries& registries() {
-    static auto* instances = new Registries;
-    return *instances;
-}
+// Use pthread + placement new instead of throwing libstdc++ containers so the
+// embedded adapter keeps its <= GLIBC_2.34 floor on newer GCC/glibc toolchains.
+pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+Entry* registry_head = nullptr;
 }
 
 extern "C" __attribute__((visibility("default")))
@@ -53,10 +58,28 @@ AclgraphCallback& AclgraphCallback::GetInstance() {
         // the session; invalid-context work never shares a healthy registry.
         device = -1;
     }
-    auto& owners = registries();
-    std::lock_guard<std::mutex> lock(owners.mutex);
-    auto& instance = owners.devices[device];
-    if (!instance) instance = new AclgraphCallback;
+    static_assert(alignof(AclgraphCallback) <= alignof(std::max_align_t));
+    static_assert(alignof(Entry) <= alignof(std::max_align_t));
+    pthread_mutex_lock(&registry_mutex);
+    for (Entry* entry = registry_head; entry != nullptr; entry = entry->next) {
+        if (entry->device == device) {
+            auto* found = entry->instance;
+            pthread_mutex_unlock(&registry_mutex);
+            return *found;
+        }
+    }
+    void* mem = std::malloc(sizeof(AclgraphCallback));
+    void* entry_mem = std::malloc(sizeof(Entry));
+    if (!mem || !entry_mem) {
+        std::free(mem);
+        std::free(entry_mem);
+        pthread_mutex_unlock(&registry_mutex);
+        std::abort();
+    }
+    auto* instance = new (mem) AclgraphCallback();
+    auto* entry = new (entry_mem) Entry{device, instance, registry_head};
+    registry_head = entry;
+    pthread_mutex_unlock(&registry_mutex);
     return *instance;
 }
 }

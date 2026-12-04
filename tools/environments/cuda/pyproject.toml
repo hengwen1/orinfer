@@ -4,11 +4,10 @@ version = "0.5.1"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "orinfer-tools",
-    "cuda-python>=12.6.2.post1,<13",
-    "nvidia-nccl-cu12>=2.27.7",
+    "cuda-python>=13.0.3,<14",
     "tilelang>=0.1.15",
-    "torch==2.14.1+orinfer1",
-    "torchvision==0.29.1+orinfer1",
+    "torch==2.15.0",
+    "torchvision==0.29.2",
     "transformers[chat-template,vision]>=5.21.0",
 ]
 
@@ -20,8 +19,6 @@ environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
 
 [tool.uv.sources]
 orinfer-tools = { path = "../../..", editable = true }
-torch = { url = "https://github.com/iMMIQ/pytorch/releases/download/jetson-v2.14.1-orinfer1-cu126-cp312-sm87/torch-2.14.1%2Borinfer1-cp312-cp312-linux_aarch64.whl" }
-torchvision = { url = "https://github.com/iMMIQ/pytorch/releases/download/jetson-v2.14.1-orinfer1-cu126-cp312-sm87/torchvision-0.29.1%2Borinfer1-cp312-cp312-linux_aarch64.whl" }
 
 [[tool.uv.index]]
 name = "pypi"
