@@ -8,6 +8,7 @@ mod decode_fusions;
 mod draft_batch;
 mod draft_rows;
 mod experts;
+mod geometry;
 mod hc;
 mod inputs;
 mod mixed;
