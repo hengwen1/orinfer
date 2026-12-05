@@ -377,3 +377,34 @@ def projection_parts(geometry, layer, kind):
             ("index_key", g.index_query, g.index_query + g.index_key),
         ]
     raise ValueError(f"Unsupported fused projection kind: {kind}")
+
+
+def recipe_geometry(manifest):
+    """Recover layer count and mixer kinds from an adapter-built manifest.
+
+    The Rust adapter is the single authority: it names every layer section
+    ``<program>/layer{N}/...``. The builder must never restate 48 or 40.
+    """
+    layers = set()
+    for name in manifest.get("programs", {}):
+        if "/layer" not in name:
+            continue
+        number = name.split("/layer", 1)[1].split("/", 1)[0]
+        if number.isdigit():
+            layers.add(int(number))
+    if not layers:
+        raise ValueError("Manifest exposes no layer sections")
+    if layers != set(range(max(layers) + 1)):
+        raise ValueError("Manifest layer sections are not contiguous")
+    kinds = (manifest.get("batch_layout") or {}).get("layers")
+    if not kinds or len(kinds) != len(layers):
+        raise ValueError("Manifest batch layout does not cover every layer")
+    return {
+        "layers": len(layers),
+        "attention": [kind == "full_attention" for kind in kinds],
+        "ple_layers": sorted(
+            layer
+            for layer in layers
+            if any(f"/layer{layer}/ple" in name for name in manifest["programs"])
+        ),
+    }

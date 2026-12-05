@@ -41,6 +41,11 @@ def publish(package, manifest, compiler, *, data=None):
     retired = set()
     next_op = {}
     prev_op = {}
+    from orinfer_build.models.qwen4_35b_a3b.geometry import recipe_geometry
+
+    # Layer count and mixer kinds come from the adapter's own manifest; the
+    # builder never restates 48 or 40.
+    recipe = recipe_geometry(manifest)
     for pname, ops in manifest["programs"].items():
         if pname.startswith(("flash_decode/", "draft_rows/")):
             knames = [op["name"] for op in ops if op["kind"] == "kernel"]
@@ -643,7 +648,7 @@ def publish(package, manifest, compiler, *, data=None):
     intra_fused = 0
     cross_fused = 0
     programs = manifest["programs"]
-    for layer in range(48):
+    for layer in range(recipe["layers"]):
         post_ops = [
             op["name"]
             for op in programs.get(f"flash_decode/layer{layer}/post", [])
@@ -794,8 +799,8 @@ def publish(package, manifest, compiler, *, data=None):
 
     # 5. Fuse GDN ssm_norm + Q4 K=6144 rotation in flash_decode (36L) AND prefill_m4096 (36L)
     gdn_fused_decode = 0
-    for layer in range(48):
-        if layer % 4 == 3:
+    for layer in range(recipe["layers"]):
+        if recipe["attention"][layer]:
             continue
         k0 = kernels.get(f"flash_decode/layer{layer}/post/k0")
         k1 = kernels.get(f"flash_decode/layer{layer}/post/k1")
@@ -1233,7 +1238,9 @@ def publish(package, manifest, compiler, *, data=None):
 
     # 8. Fuse flash_decode quant_a8 + q4_rotation across all 48 pre layers + head (49 total)
     qr_fused = 0
-    for pname in [f"flash_decode/layer{layer}/pre" for layer in range(48)] + ["flash_decode/head"]:
+    for pname in [f"flash_decode/layer{layer}/pre" for layer in range(recipe["layers"])] + [
+        "flash_decode/head"
+    ]:
         knames = [op["name"] for op in programs.get(pname, []) if op["kind"] == "kernel"]
         for qname, rname in pairwise(knames):
             if not rname.endswith("/q4_rotation"):
@@ -1280,7 +1287,7 @@ def publish(package, manifest, compiler, *, data=None):
     gdn_ab_fused = 0
     qsa_kvi_count = 0
     w8_roles = {"A", "Weight", "WeightScale", "TokenScale", "Output"}
-    for layer in range(48):
+    for layer in range(recipe["layers"]):
         knames = [
             op["name"]
             for op in programs.get(f"flash_decode/layer{layer}/pre", [])
@@ -1335,7 +1342,7 @@ def publish(package, manifest, compiler, *, data=None):
                 launches[sn] = dict(launches[kb["name"]], name=sn)
                 gdn_ab_fused += 1
             elif (
-                layer % 4 == 3
+                recipe["attention"][layer]
                 and set(pa) == w8_roles
                 and set(pb) == w8_roles
                 and set(pc) == w8_roles
@@ -1719,7 +1726,7 @@ def publish(package, manifest, compiler, *, data=None):
     shexp_rg_fused = 0
     out_proj_upgraded = 0
     attn_gate_upgraded = 0
-    for layer in range(48):
+    for layer in range(recipe["layers"]):
         pre_ops = [
             op["name"]
             for op in programs.get(f"flash_decode/layer{layer}/pre", [])

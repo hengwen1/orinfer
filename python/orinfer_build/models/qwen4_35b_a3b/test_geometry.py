@@ -266,3 +266,40 @@ class ConfigValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecipeGeometryTests(unittest.TestCase):
+    def manifest(self, layers, ple_layer, attention_every=4):
+        kinds = [
+            "full_attention" if i % attention_every == attention_every - 1 else "linear_attention"
+            for i in range(layers)
+        ]
+        programs = {"prefill": []}
+        for layer in range(layers):
+            programs[f"prefill/layer{layer}/k0"] = []
+            if layer == ple_layer:
+                programs[f"prefill/layer{layer}/ple/k0"] = []
+        return {"programs": programs, "batch_layout": {"layers": kinds}}
+
+    def test_recovers_both_families_without_restating_layer_counts(self):
+        from orinfer_build.models.qwen4_35b_a3b.geometry import recipe_geometry
+
+        for layers, ple in ((48, 1), (40, 1)):
+            g = recipe_geometry(self.manifest(layers, ple))
+            self.assertEqual(g["layers"], layers)
+            self.assertEqual(sum(g["attention"]), layers // 4)
+            self.assertEqual(g["ple_layers"], [ple])
+
+    def test_noncontiguous_or_uncovered_layers_are_rejected(self):
+        from orinfer_build.models.qwen4_35b_a3b.geometry import recipe_geometry
+
+        sparse = {
+            "programs": {"prefill/layer0/k0": [], "prefill/layer2/k0": []},
+            "batch_layout": {"layers": ["linear_attention"] * 3},
+        }
+        with self.assertRaises(ValueError):
+            recipe_geometry(sparse)
+        with self.assertRaises(ValueError):
+            recipe_geometry({"programs": {}, "batch_layout": {"layers": []}})
+        with self.assertRaises(ValueError):
+            recipe_geometry({"programs": {"prefill/layer0/k0": []}, "batch_layout": {"layers": []}})
