@@ -10,7 +10,13 @@ from unittest.mock import patch
 import numpy as np
 from safetensors.numpy import save_file
 
-from orinfer_build.models.flash_next.weights import coverage, check_piece, payload_hash, publish
+from orinfer_build.models.flash_next.weights import (
+    coverage,
+    check_piece,
+    merge,
+    payload_hash,
+    publish,
+)
 from orinfer_build.models.flash_next.checkpoint import Checkpoint
 from orinfer_build.quantization.e8p import basis
 from orinfer_build.quantization.embedding_vq import pack, decode
@@ -213,6 +219,79 @@ class PublishedFlashWeightsTests(unittest.TestCase):
             (output / "model.safetensors.index.json").write_text(json.dumps(index))
             with self.assertRaises(ValueError):
                 Checkpoint(output)
+
+    def test_merge_joins_mtp_component_without_reencoding(self):
+        with tempfile.TemporaryDirectory() as d:
+            converted, source, records, config, frontend, contract = self.fixture(d)
+            text = Path(d) / "text"
+            with patch(
+                "orinfer_build.models.flash_next.weights.source_and_records",
+                return_value=(source, contract, records),
+            ):
+                publish(converted, text, "unused-index", config, frontend)
+
+            # Publish a one-tensor MTP component with its own contract.
+            mtp_source = FakeSource(
+                {"mtp.pre_fc_norm_hidden.weight": {"shape": [3], "dtype": "BF16"}}
+            )
+            mtp_converted = Path(d) / "mtp-converted"
+            mtp_converted.mkdir()
+            raw = np.array([0x3F80, 0xBF80, 0x4000], np.uint16).tobytes()
+            mtp_record = self.write(
+                mtp_converted, mtp_source, "mtp.pre_fc_norm_hidden.weight", 0, 3, "original", raw
+            )
+            mtp_config = Path(d) / "mtp-config.json"
+            mtp_config.write_text(
+                json.dumps(
+                    {
+                        "model_type": "qwen4_exp",
+                        "text_config": {"num_hidden_layers": 1, "mtp_num_hidden_layers": 1},
+                    }
+                )
+            )
+            mtp_contract = dict(contract, component="mtp")
+            mtp = Path(d) / "mtp"
+            with patch(
+                "orinfer_build.models.flash_next.weights.source_and_records",
+                return_value=(mtp_source, mtp_contract, [mtp_record]),
+            ):
+                publish(mtp_converted, mtp, "unused-index", mtp_config, frontend)
+
+            merged = Path(d) / "merged"
+            result = merge(text, mtp, merged)
+            index = json.loads((merged / "model.safetensors.index.json").read_text())
+            self.assertEqual(result["tensors"], len(index["weight_map"]))
+            model = Checkpoint(merged)
+            np.testing.assert_array_equal(
+                model.tensor("mtp.pre_fc_norm_hidden.weight"), [1.0, -1.0, 2.0]
+            )
+            self.assertTrue(
+                all(
+                    name.startswith("mtp-")
+                    for key, name in index["weight_map"].items()
+                    if key.startswith("mtp.")
+                )
+            )
+            # Merging is append-only: the text index entries are untouched.
+            text_index = json.loads((text / "model.safetensors.index.json").read_text())
+            for key, name in text_index["weight_map"].items():
+                self.assertEqual(index["weight_map"][key], name)
+
+    def test_merge_rejects_duplicate_or_incomplete_publications(self):
+        with tempfile.TemporaryDirectory() as d:
+            converted, source, records, config, frontend, contract = self.fixture(d)
+            text = Path(d) / "text"
+            with patch(
+                "orinfer_build.models.flash_next.weights.source_and_records",
+                return_value=(source, contract, records),
+            ):
+                publish(converted, text, "unused-index", config, frontend)
+            with self.assertRaises(ValueError):
+                merge(text, text, Path(d) / "merged")
+            empty = Path(d) / "empty"
+            empty.mkdir()
+            with self.assertRaises(ValueError):
+                merge(text, empty, Path(d) / "merged")
 
     def test_incomplete_conversion_does_not_consume_any_weight(self):
         with tempfile.TemporaryDirectory() as d:

@@ -39,10 +39,21 @@ class PleLookup:
         self.names = [n for _, n in indexed]
         self.starts = []
         self.total = 0
-        for name in self.names:
-            shape = checkpoint.shape(name)
-            if len(shape) != 2 or shape[1] != 160:
+        # PLE row width is checkpoint geometry: 160 (Flash Next) or 128 (Qwen4).
+        # Derive it from the published shards and cross-check the config when the
+        # key is present (older fixtures omit it).
+        shapes = [checkpoint.shape(name) for name in self.names]
+        if any(len(shape) != 2 for shape in shapes):
+            raise ValueError("Invalid native PLE width")
+        widths = {shape[1] for shape in shapes}
+        if len(widths) != 1:
+            raise ValueError("Invalid native PLE width")
+        self.width = widths.pop()
+        if text.get("ple_embed_dim") is not None:
+            derived = int(text["ple_embed_dim"]) // ((self.ngram - 1) * self.heads)
+            if derived != self.width:
                 raise ValueError("Invalid native PLE width")
+        for shape in shapes:
             self.starts.append(self.total)
             self.total += shape[0]
         if any(o < 0 or o + s > self.total for o, s in zip(self.offsets, self.sizes, strict=True)):

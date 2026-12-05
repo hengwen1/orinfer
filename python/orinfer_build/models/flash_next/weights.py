@@ -255,8 +255,8 @@ def publish(converted, output, index, config, frontend, *, consume=True):
     if not audit["complete"]:
         raise ValueError("Conversion is incomplete; refusing publication")
     configuration = json.loads(Path(config).read_text())
-    if configuration.get("model_type") != "qwen4_exp":
-        raise ValueError("Flash Next configuration required")
+    if configuration.get("model_type") not in ("qwen4_exp", "qwen4_moe"):
+        raise ValueError("Flash Next or Qwen4 configuration required")
     layers = (
         configuration["text_config"].get("mtp_num_hidden_layers")
         if component == "mtp"
@@ -373,15 +373,103 @@ def publish(converted, output, index, config, frontend, *, consume=True):
     return state
 
 
+def merge(primary, extra, output):
+    """Join separately published components into one model directory.
+
+    The converter publishes the text and MTP components separately because
+    each has its own progress file and contract. The native model expects a
+    single weight index containing both, so the validated publications are
+    joined here with collision-free shard names and one index. Payload bytes
+    are copied verbatim, never re-encoded.
+    """
+    primary, extra, output = Path(primary), Path(extra), Path(output)
+    if output.resolve() in (primary.resolve(), extra.resolve()):
+        raise ValueError("Merge destination must differ from its inputs")
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("Refusing a nonempty merge destination")
+    for directory in (primary, extra):
+        state_path = directory / "publication-progress.json"
+        if not state_path.is_file():
+            raise ValueError(f"Not a validated publication: {directory.name}")
+        state = json.loads(state_path.read_text())
+        if not state.get("complete"):
+            raise ValueError(f"Incomplete publication: {directory.name}")
+    pconfig = json.loads((primary / "config.json").read_text())
+    econfig = json.loads((extra / "config.json").read_text())
+    pquant = pconfig.get("quantization_config", {})
+    equant = econfig.get("quantization_config", {})
+    if equant.get("component") != "mtp" or pquant.get("component") not in (None, "text"):
+        raise ValueError("Only an MTP component can be merged into a text model")
+    for key in ("quant_method", "version", "basis", "expert_rotation", "seed"):
+        if pquant.get(key) != equant.get(key):
+            raise ValueError(f"Component quantization contracts differ: {key}")
+    pindex = json.loads((primary / "model.safetensors.index.json").read_text())
+    eindex = json.loads((extra / "model.safetensors.index.json").read_text())
+    if set(pindex["weight_map"]) & set(eindex["weight_map"]):
+        raise ValueError("Duplicate tensor keys across components")
+    output.mkdir(parents=True)
+    for path in primary.iterdir():
+        if (
+            path.is_file()
+            and path.suffix != ".safetensors"
+            and path.name != "model.safetensors.index.json"
+        ):
+            shutil.copyfile(path, output / path.name)
+    weight_map = dict(pindex["weight_map"])
+    hashes = dict(pindex["metadata"].get("orinfer.sha256", {}))
+    payload_bytes = pindex["metadata"]["total_size"]
+    weight_bytes = 0
+    for name in sorted(set(pindex["weight_map"].values())):
+        target = output / name
+        shutil.copyfile(primary / name, target)
+        weight_bytes += target.stat().st_size
+    for name in sorted(set(eindex["weight_map"].values())):
+        target = output / f"mtp-{name}"
+        shutil.copyfile(extra / name, target)
+        begin, _ = header(target)
+        payload_bytes += target.stat().st_size - begin
+        weight_bytes += target.stat().st_size
+        hashes[target.name] = eindex["metadata"]["orinfer.sha256"][name]
+    for key, name in eindex["weight_map"].items():
+        weight_map[key] = f"mtp-{name}"
+    atomic_json(
+        output / "model.safetensors.index.json",
+        {
+            "metadata": {"total_size": payload_bytes, "orinfer.sha256": hashes},
+            "weight_map": weight_map,
+        },
+    )
+    return dict(
+        model=str(output),
+        tensors=len(weight_map),
+        weight_bytes=weight_bytes,
+        payload_bytes=payload_bytes,
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--converted", type=Path, required=True)
-    p.add_argument("--index", type=Path, required=True)
+    p.add_argument("--converted", type=Path)
+    p.add_argument("--index", type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--config", type=Path)
     p.add_argument("--frontend", type=Path)
     p.add_argument("--keep-temporary-shards", action="store_true")
+    p.add_argument(
+        "--merge",
+        nargs=2,
+        type=Path,
+        metavar=("TEXT", "MTP"),
+        help="Join a text and an MTP publication into --output",
+    )
     a = p.parse_args()
+    if a.merge:
+        if not a.output:
+            p.error("--merge requires --output")
+        print(json.dumps(merge(*a.merge, a.output), indent=2), flush=True)
+        return
+    if not a.converted or not a.index:
+        p.error("--converted and --index are required unless --merge is used")
     if a.output:
         if not a.config or not a.frontend:
             p.error("Publication requires --config and --frontend")
