@@ -954,11 +954,15 @@ impl Lookup {
             }
         }
         let (emb_values, ple_values) = self.fetch_rows(&embedding_rows, &ple_rows)?;
-        let mut embedding = Vec::with_capacity(tokens.len() * 5120);
+        // Capacity hint from the decoded row widths; the values themselves
+        // already carry their checkpoint width.
+        let emb_stride = emb_values.first().map_or(0, |row| row.len() * 2);
+        let ple_stride = ple_values.first().map_or(0, |row| row.len() * 2);
+        let mut embedding = Vec::with_capacity(tokens.len() * emb_stride);
         for row in &emb_values {
             extend_u16_le(&mut embedding, row);
         }
-        let mut ple = Vec::with_capacity(if draft { 0 } else { tokens.len() * 5120 });
+        let mut ple = Vec::with_capacity(if draft { 0 } else { tokens.len() * ple_stride });
         for row in &ple_values {
             extend_u16_le(&mut ple, row);
         }
@@ -1047,11 +1051,13 @@ impl Lookup {
         let mut ple_cursor = 0usize;
         for &(tokens, _, capacity) in items {
             let n = tokens.len();
-            let mut embedding = Vec::with_capacity(n * 5120);
+            let emb_stride = emb_values.first().map_or(0, |row| row.len() * 2);
+            let ple_stride = ple_values.first().map_or(0, |row| row.len() * 2);
+            let mut embedding = Vec::with_capacity(n * emb_stride);
             for row in &emb_values[emb_cursor..emb_cursor + n] {
                 extend_u16_le(&mut embedding, row);
             }
-            let mut ple = Vec::with_capacity(n * 5120);
+            let mut ple = Vec::with_capacity(n * ple_stride);
             for row in &ple_values[ple_cursor..ple_cursor + n * 16] {
                 extend_u16_le(&mut ple, row);
             }
@@ -1148,6 +1154,8 @@ fn decode_row(
     } else {
         width
     };
+    // One row packet fits the widest representable row (2560 INT8 embedding
+    // bytes); PLE packets are 2 + width/4 bytes.
     let mut stack = [0u8; 2560];
     let packet = &mut stack[..stride];
     source

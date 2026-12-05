@@ -59,7 +59,11 @@ fn recipe(tokens: usize) -> Result<Recipe> {
 
 /// Freeze layer boundaries after prerequisites are inserted. Later local
 /// fusions update both the full program and its stages to keep them identical.
-pub(super) fn stages(manifest: &mut Manifest, operands: &crate::packet::Operands) -> Result<()> {
+pub(super) fn stages(
+    manifest: &mut Manifest,
+    operands: &crate::packet::Operands,
+    g: &super::geometry::Qwen4,
+) -> Result<()> {
     let mut registrations = vec![];
     for plan in &mut manifest.prefill_plans {
         if plan.chunk_tokens < 512 {
@@ -91,7 +95,7 @@ pub(super) fn stages(manifest: &mut Manifest, operands: &crate::packet::Operands
                 layer = number;
             }
         }
-        if starts.len() != 48 {
+        if starts.len() != g.layers {
             return Err("Incomplete Flash prefill layer partition".into());
         }
         starts.push(operations.len());
@@ -203,7 +207,11 @@ pub(super) fn section(
         })
         .collect()
 }
-pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Result<()> {
+pub(super) fn build(
+    manifest: &mut Manifest,
+    profiles: &[PrefillProfile],
+    g: &super::geometry::Qwen4,
+) -> Result<()> {
     if manifest.chunk_tokens != 4096 {
         return Err("Unsupported Flash scheduling/features contract".into());
     }
@@ -221,8 +229,8 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
         manifest.token.clone(),
         manifest.status.clone(),
     ]);
-    for layer in 0..48 {
-        let suffixes: &[&str] = if layer % 4 == 3 {
+    for layer in 0..g.layers {
+        let suffixes: &[&str] = if g.is_attention(layer) {
             &[
                 "key",
                 "value",
@@ -248,7 +256,7 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
                 "index",
                 "pending",
             ]
-            .map(|s| format!("State_48_{s}")),
+            .map(|s| format!("State_{}_{s}", g.mtp_layer())),
         );
     }
     if states != manifest.reset_buffers.iter().cloned().collect() {
@@ -263,7 +271,11 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
             .buffers
             .iter()
             .find(|b| b.name == history)
-            .is_none_or(|b| b.bytes().ok() != Some(61440) || b.data.is_some())
+            .is_none_or(|b| {
+                b.bytes().ok()
+                    != Some(g.taps * g.conv_channels() * crate::artifact::Dtype::Bf16.bytes())
+                    || b.data.is_some()
+            })
         {
             return Err("Missing Flash convolution history output role".into());
         }
@@ -279,16 +291,22 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
             1 + usize::from(manifest.vision.is_some()),
             None,
         );
-        for layer in 0..48 {
-            let count = match layer {
-                0 => r.first,
-                1 => r.ple,
-                47 => r.last,
-                _ if layer % 4 == 3 => r.attention,
-                _ => r.recurrent,
+        let ple_layer = g.ple_layers.first().copied();
+        let last = g.layers - 1;
+        for layer in 0..g.layers {
+            let count = if layer == 0 {
+                r.first
+            } else if Some(layer) == ple_layer {
+                r.ple
+            } else if layer == last {
+                r.last
+            } else if g.is_attention(layer) {
+                r.attention
+            } else {
+                r.recurrent
             };
-            let history = (layer % 4 != 3).then_some((
-                if layer == 1 {
+            let history = (!g.is_attention(layer)).then_some((
+                if Some(layer) == ple_layer {
                     r.ple_history_at
                 } else {
                     r.history_at
@@ -342,7 +360,7 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
     }
     let mut expected = BTreeMap::new();
     let mut divisors = BTreeMap::new();
-    for layer in (3..48).step_by(4) {
+    for layer in (0..g.layers).filter(|&l| g.is_attention(l)) {
         for (suffix, stride) in [
             ("key", 512),
             ("value", 512),
@@ -362,9 +380,9 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
             ("value_scale", 16),
             ("index", 64),
         ] {
-            expected.insert(format!("State_48_{suffix}"), stride);
+            expected.insert(format!("State_{}_{suffix}", g.mtp_layer()), stride);
         }
-        divisors.insert("State_48_index".into(), 4);
+        divisors.insert(format!("State_{}_index", g.mtp_layer()), 4);
     }
     if kv.buffers != expected || kv.prefix_divisors != divisors {
         return Err("Flash KV layout differs from group-64 INT8 and group-4 index storage".into());
@@ -413,7 +431,7 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
                 buffers: kv
                     .buffers
                     .keys()
-                    .filter(|n| !n.starts_with("State_48_"))
+                    .filter(|n| !n.starts_with(&format!("State_{}_", g.mtp_layer())))
                     .cloned()
                     .chain([score_role(tokens, "Target")])
                     .collect(),
@@ -422,7 +440,7 @@ pub(super) fn build(manifest: &mut Manifest, profiles: &[PrefillProfile]) -> Res
     }
     super::vision::register(manifest, &mut programs)?;
     manifest.programs = programs;
-    super::mtp::build(manifest)?;
-    super::batching::register(manifest)?;
+    super::mtp::build(manifest, g)?;
+    super::batching::register(manifest, g)?;
     Ok(())
 }

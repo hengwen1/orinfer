@@ -9,16 +9,16 @@ pub(super) fn present(m: &Manifest) -> bool {
         .contains_key("causal_rows/verify/layer0/private/k0")
 }
 
-pub(super) fn register(m: &mut Manifest) {
+pub(super) fn register(m: &mut Manifest, g: &super::geometry::Qwen4) {
     for family in ["target", "verify", "restore"] {
-        for layer in 0..48 {
+        for layer in 0..g.layers {
             let section = if family == "restore" {
                 format!("layer{layer}")
             } else {
                 format!("layer{layer}/private")
             };
             let count = if family == "restore" {
-                if layer == 1 {
+                if Some(layer) == g.ple_layers.first().copied() {
                     3
                 } else if layer % 4 == 3 {
                     1

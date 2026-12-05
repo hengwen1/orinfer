@@ -213,3 +213,73 @@ impl Qwen4 {
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+impl Qwen4 {
+    /// Flash Next dimensions used by the recipe's own unit fixtures.
+    pub fn flash_next_fixture() -> Self {
+        Self::read(&fixture_request(48)).unwrap()
+    }
+
+    /// Qwen4-35B-A3B dimensions, for tests that exercise the new geometry.
+    pub fn qwen4_35b_fixture() -> Self {
+        Self::read(&fixture_request(40)).unwrap()
+    }
+}
+
+/// A minimal creation request carrying only `text_config` for tests.
+#[cfg(test)]
+pub(crate) fn fixture_request(layers: usize) -> CreateRequest {
+    let qwen4_35b = layers == 40;
+    let (hidden, experts, top_k, intermediate, rank) = if qwen4_35b {
+        (2048, 256, 8, 512, 256)
+    } else {
+        (2560, 512, 10, 640, 320)
+    };
+    serde_json::from_value(serde_json::json!({
+        "config": {"text_config": {
+            "hidden_size": hidden,
+            "num_hidden_layers": layers,
+            "num_experts": experts,
+            "num_experts_per_tok": top_k,
+            "moe_intermediate_size": intermediate,
+            "shared_expert_intermediate_size": intermediate,
+            "hc_count": 4,
+            "hc_lowrank": rank,
+            "head_dim": 256,
+            "num_attention_heads": if qwen4_35b { 16 } else { 24 },
+            "num_key_value_heads": 2,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": if qwen4_35b { 32 } else { 48 },
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "ple_embed_dim": hidden,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 2048,
+            "vocab_size": 248320,
+            "ple_layer_ids": [2],
+            "layer_types": (0..layers)
+                .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" })
+                .collect::<Vec<_>>()
+        }},
+        "architecture": "flash_next",
+        "compute_policy": "int8_quality",
+        "expected_signature": {},
+        "metadata": {
+            "schema_version": 1, "target": "sm_87", "model": "test",
+            "chunk_tokens": 4096, "max_context": 262144, "vocab": 16,
+            "toolchain": {}, "buffers": [], "reset_buffers": [],
+            "input": "i", "token": "t", "status": "s", "logits": "l",
+            "position": "p", "weight_bytes": 0, "weight_parameters": 0,
+            "weight_scope": "test"
+        },
+        "prefill_profiles": []
+    }))
+    .unwrap()
+}

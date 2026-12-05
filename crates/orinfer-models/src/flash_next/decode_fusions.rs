@@ -101,7 +101,12 @@ const RULES: &[Rule] = &[
     },
 ];
 
-pub(super) fn build(manifest: &mut Manifest, all: &[Kernel], exhaustive: bool) -> Result<()> {
+pub(super) fn build(
+    manifest: &mut Manifest,
+    all: &[Kernel],
+    exhaustive: bool,
+    g: &super::geometry::Qwen4,
+) -> Result<()> {
     let contracts = kernels(all);
     let rules: BTreeMap<_, _> = RULES.iter().map(|rule| (rule.symbol, rule)).collect();
     let anchors = all.iter().filter(|k| rules.contains_key(k.symbol.as_str()));
@@ -157,7 +162,8 @@ pub(super) fn build(manifest: &mut Manifest, all: &[Kernel], exhaustive: bool) -
                     }
                     if let Some(storage) = &storage {
                         storage.check(source, Dtype::F16, false, |b| {
-                            Ok(*bytes == 61440 && b.bytes()? == *bytes)
+                            Ok(*bytes == 2 * (g.taps - 1) * g.conv_channels()
+                                && b.bytes()? == *bytes)
                         })?;
                     }
                     retire(skip, [i + 1])?;
@@ -172,7 +178,7 @@ pub(super) fn build(manifest: &mut Manifest, all: &[Kernel], exhaustive: bool) -
                     .chain(finish_output),
             )?;
             if let Some(storage) = &storage {
-                validate_storage(k, &adjacent, |name, dtype, bytes, immutable| {
+                validate_storage(k, &adjacent, g, |name, dtype, bytes, immutable| {
                     storage
                         .check(name, dtype, immutable, |b| Ok(b.bytes()? == bytes))
                         .map(|_| ())
@@ -190,6 +196,7 @@ pub(super) fn build(manifest: &mut Manifest, all: &[Kernel], exhaustive: bool) -
 fn validate_storage(
     k: &Kernel,
     adjacent: &[&Kernel],
+    g: &super::geometry::Qwen4,
     check: impl Fn(&str, Dtype, usize, bool) -> Result<()>,
 ) -> Result<()> {
     use Dtype::{F16, F32, I8, I32, U32};
@@ -204,37 +211,41 @@ fn validate_storage(
         }
         _ => {}
     }
+    // Row extent of one decode step is the feature width the kernels tile over.
+    let (h, streams) = (g.hidden, g.hc_streams);
+    let hw = g.hc_width();
+    let specs: &[(Dtype, usize, bool)] = match k.symbol.as_str() {
+        // Extents are bytes: Block = hidden, streams = hc_count, and the
+        // residual/norm operands span the convolution width.
+        "hc_combine_norm_kernel" => &[
+            (F16, 2 * h, false),
+            (F16, 2 * streams, false),
+            (F16, 2 * g.conv_channels(), false),
+            (F16, 2 * g.conv_channels(), false),
+            (F16, 2 * g.conv_channels(), false),
+            (F32, 4 * g.conv_channels(), true),
+        ],
+        "gdn_conv_inplace_kernel" => &[
+            (F16, 2 * (g.taps - 1) * g.conv_channels(), false),
+            (F16, 2 * g.gdn_qk_width(), false),
+            (F16, 2 * g.gdn_qk_width(), false),
+            (F16, 2 * g.gdn_v_width(), false),
+            (F32, 4 * 4 * hw, true),
+            (F16, 2 * hw, false),
+            (I32, 4, false),
+            (I32, 4, false),
+            (I32, 4, false),
+        ],
+        _ => &[],
+    };
     let (grid, block, specs): (_, _, &[(Dtype, usize, bool)]) = match k.symbol.as_str() {
-        "hc_combine_norm_kernel" => (
-            [1, 4, 1],
-            [256, 1, 1],
-            &[
-                (F16, 5120, false),
-                (F16, 8, false),
-                (F16, 20480, false),
-                (F16, 20480, false),
-                (F16, 20480, false),
-                (F32, 40960, true),
-            ],
-        ),
-        "gdn_conv_inplace_kernel" => (
-            [1, 80, 1],
-            [16, 1, 1],
-            &[
-                (F16, 61440, false),
-                (F16, 4096, false),
-                (F16, 4096, false),
-                (F16, 12288, false),
-                (F32, 163840, true),
-                (F16, 20480, false),
-                (I32, 4, false),
-                (I32, 4, false),
-                (I32, 4, false),
-            ],
-        ),
+        "hc_combine_norm_kernel" => ([1, streams as u32, 1], [256, 1, 1], specs),
+        "gdn_conv_inplace_kernel" => ([1, (g.conv_channels() / 128) as u32, 1], [16, 1, 1], specs),
         "rotate_dispatch_a8_kernel" => (
             [1, 1, 1],
             k.block,
+            // Ten dispatch slots over the expert intermediate width. The
+            // producer contract fixes the extent, so it stays literal here.
             &[
                 (F16, 20, false),
                 (U32, 12800, false),
@@ -253,6 +264,7 @@ fn validate_storage(
         "rotate_split_a8_kernel" => (
             [10, 1, 1],
             k.block,
+            // Ten split slots over the shared-expert intermediate width.
             &[
                 (U32, 3200, false),
                 (U32, 3200, false),
@@ -266,6 +278,8 @@ fn validate_storage(
         "hc_up13_finish_kernel" => {
             let rank = adjacent[1].grid[0] as usize;
             let low = buffer(k, 0)?;
+            // Rank 256 and 320 are both representable; the producer grid
+            // selects the group and the buffer extents must match it.
             for rank in [256_usize, 320]
                 .into_iter()
                 .filter(|n| n.div_ceil(128) == rank)
@@ -276,8 +290,8 @@ fn validate_storage(
                 for (i, dtype, bytes, immutable) in [
                     (1, U32, 80 * (rank / 64) * 128 * 10 * 4, true),
                     (2, U32, 80 * (rank / 64) * 128 * 16 * 4, true),
-                    (3, F16, 20480, false),
-                    (4, F16, 5120, false),
+                    (3, F16, 2 * g.hc_width(), false),
+                    (4, F16, 2 * g.hidden, false),
                 ] {
                     check(buffer(k, i)?, dtype, bytes, immutable)?;
                 }

@@ -43,13 +43,18 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn causal_begin(m: &Manifest, tokens: usize, gather: bool) -> Vec<Operation> {
+pub(super) fn causal_begin(
+    m: &Manifest,
+    tokens: usize,
+    gather: bool,
+    g: &super::geometry::Qwen4,
+) -> Vec<Operation> {
     let mut ops = Vec::new();
     if !gather && tokens != 512 {
         ops.push(Operation::Copy {
             source: format!("DraftM{tokens}_Embedding"),
             destination: "DraftM512_Embedding".into(),
-            bytes: tokens * 5120,
+            bytes: tokens * 2 * g.hidden,
         });
     }
     if gather {
@@ -60,7 +65,7 @@ pub(super) fn causal_begin(m: &Manifest, tokens: usize, gather: bool) -> Vec<Ope
         ops.push(Operation::Copy {
             source: "DraftM1_Condition".into(),
             destination: "DraftM512_Condition".into(),
-            bytes: 20480,
+            bytes: 2 * g.hc_width(),
         });
     }
     ops.push(Operation::Kernel {
@@ -74,7 +79,7 @@ pub(super) fn causal_begin(m: &Manifest, tokens: usize, gather: bool) -> Vec<Ope
     ops
 }
 
-pub(super) fn configure(m: &mut Manifest) -> Result<()> {
+pub(super) fn configure(m: &mut Manifest, g: &super::geometry::Qwen4) -> Result<()> {
     let Some(spec) = m.mtp.clone() else {
         return Ok(());
     };
@@ -93,7 +98,7 @@ pub(super) fn configure(m: &mut Manifest) -> Result<()> {
     let mut head_program = vec![Operation::Copy {
         source: "DraftM1_Condition".into(),
         destination: "DraftRows_Hidden".into(),
-        bytes: 20480,
+        bytes: 2 * g.hc_width(),
     }];
     head_program.extend(head);
     head_program.extend([
@@ -108,7 +113,7 @@ pub(super) fn configure(m: &mut Manifest) -> Result<()> {
     ]);
     for warm in &spec.warm_plans {
         let n = warm.tokens;
-        let mut body = causal_begin(m, n, true);
+        let mut body = causal_begin(m, n, true, g);
         body.extend(
             ["embedding", "condition"]
                 .into_iter()
@@ -133,8 +138,8 @@ pub(super) fn configure(m: &mut Manifest) -> Result<()> {
             },
         ]);
         // Replace gather with the carried endpoint condition.
-        let mut draft = causal_begin(m, 1, false);
-        draft.extend(body[causal_begin(m, n, true).len()..].to_vec());
+        let mut draft = causal_begin(m, 1, false, g);
+        draft.extend(body[causal_begin(m, n, true, g).len()..].to_vec());
 
         draft.extend(head_program.clone());
         m.programs.insert(spec.draft_program.clone(), draft);

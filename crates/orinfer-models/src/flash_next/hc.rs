@@ -6,7 +6,12 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel], exhaustive: bool) -> Result<()> {
+pub(super) fn build(
+    manifest: &mut Manifest,
+    kernels: &[Kernel],
+    exhaustive: bool,
+    g: &super::geometry::Qwen4,
+) -> Result<()> {
     let contracts = super::contracts::kernels(kernels);
     let anchors = kernels.iter().filter(|k| {
         k.symbol == "hc_prefill_up_mix_kernel"
@@ -26,6 +31,8 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel], exhaustive: boo
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| matches!(n, 512 | 4096))
                 .ok_or("Unsupported HC prefill fusion program")?;
+            let (streams, hidden) = (g.hc_streams, g.hidden);
+            let rank = g.hc_rank;
             if (program != format!("prefill_m{rows}") && program != "prefill") || index < 2 {
                 return Err("Unsupported HC prefill fusion program".into());
             }
@@ -64,16 +71,16 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel], exhaustive: boo
                         norm,
                         normalized,
                         Dtype::Bf16,
-                        vec![rows, 4, 2560],
+                        vec![rows, streams, hidden],
                         true,
                         false,
                     ),
-                    (up, 0, Dtype::Bf16, vec![rows, 320], true, false),
-                    (up, 1, Dtype::F32, vec![rows, 4], true, false),
-                    (up, 2, Dtype::F16, vec![rows, 2560], false, false),
-                    (up, 3, Dtype::F16, vec![rows, 4, 2560], false, false),
-                    (up, 4, Dtype::Bf16, vec![10240, 320], true, true),
-                    (up, 5, Dtype::F32, vec![4, 2560], true, true),
+                    (up, 0, Dtype::Bf16, vec![rows, rank], true, false),
+                    (up, 1, Dtype::F32, vec![rows, streams], true, false),
+                    (up, 2, Dtype::F16, vec![rows, hidden], false, false),
+                    (up, 3, Dtype::F16, vec![rows, streams, hidden], false, false),
+                    (up, 4, Dtype::Bf16, vec![streams * hidden, rank], true, true),
+                    (up, 5, Dtype::F32, vec![streams, hidden], true, true),
                 ] {
                     storage.check(buffer(k, arg)?, dtype, immutable, |b| {
                         Ok(if exact {
@@ -126,6 +133,11 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel], exhaustive: boo
 mod tests {
     use super::*;
     use crate::model::Operation;
+
+    /// Flash Next geometry for the fixture below.
+    fn geometry() -> super::super::geometry::Qwen4 {
+        super::super::geometry::Qwen4::flash_next_fixture()
+    }
 
     fn fixture() -> (Manifest, Vec<Kernel>) {
         let definitions = [
@@ -186,7 +198,7 @@ mod tests {
     #[test]
     fn fusion_removes_only_the_adjacent_mix() {
         let (mut m, kernels) = fixture();
-        build(&mut m, &kernels, true).unwrap();
+        build(&mut m, &kernels, true, &geometry()).unwrap();
         let names: Vec<_> = m.programs["prefill_m512"]
             .iter()
             .map(|op| {
@@ -214,7 +226,7 @@ mod tests {
             name: "wrong".into(),
         };
         assert!(
-            build(&mut m, &kernels, true)
+            build(&mut m, &kernels, true, &geometry())
                 .unwrap_err()
                 .contains("mismatch")
         );
@@ -224,7 +236,11 @@ mod tests {
             .find(|b| b.name == "Inv")
             .unwrap()
             .shape = vec![512, 8];
-        assert!(build(&mut m, &kernels, true).unwrap_err().contains("shape"));
+        assert!(
+            build(&mut m, &kernels, true, &geometry())
+                .unwrap_err()
+                .contains("shape")
+        );
     }
 
     #[test]
@@ -233,7 +249,7 @@ mod tests {
         let ops = m.programs.remove("prefill_m512").unwrap();
         m.programs.insert("decode".into(), ops);
         assert!(
-            build(&mut m, &kernels, true)
+            build(&mut m, &kernels, true, &geometry())
                 .unwrap_err()
                 .contains("program")
         );
@@ -264,7 +280,7 @@ mod tests {
             k.name = k.name.replace("m512", "m4096");
             k.args.push(crate::artifact::Argument::I32 { value: 4096 });
         }
-        build(&mut m, &kernels, true).unwrap();
+        build(&mut m, &kernels, true, &geometry()).unwrap();
         assert_eq!(m.programs["prefill"], m.programs["prefill_m4096"]);
         assert_eq!(m.programs["prefill"].len(), 4);
     }

@@ -10,26 +10,28 @@ use std::collections::BTreeMap;
 const PROFILES: [usize; 7] = [2, 4, 8, 16, 32, 64, 128];
 const POINTERS: &str = "FlashBatchPointers";
 
-pub(super) fn stages() -> Vec<(String, usize)> {
+pub(super) fn stages(g: &super::geometry::Qwen4) -> Vec<(String, usize)> {
     let pre = 12;
     let post = 29;
     let mut out = vec![("begin".into(), 1), ("head".into(), 9)];
-    for layer in 0..48 {
-        let attention = layer % 4 == 3;
-        if layer == 1 {
+    let ple_layer = g.ple_layers.first().copied();
+    for layer in 0..g.layers {
+        let attention = g.is_attention(layer);
+        let ple = Some(layer) == ple_layer;
+        if ple {
             out.push((format!("layer{layer}/ple"), 7));
         }
         out.extend([
             (
                 format!("layer{layer}/pre"),
-                pre - usize::from(attention) + usize::from(layer == 1),
+                pre - usize::from(attention) + usize::from(ple),
             ),
             (format!("layer{layer}/post"), post - usize::from(attention)),
             (
                 format!("layer{layer}/private"),
                 if attention {
                     19
-                } else if layer == 1 {
+                } else if ple {
                     4
                 } else {
                     2
@@ -40,7 +42,7 @@ pub(super) fn stages() -> Vec<(String, usize)> {
     out
 }
 
-pub(super) fn register(m: &mut Manifest) -> Result<()> {
+pub(super) fn register(m: &mut Manifest, g: &super::geometry::Qwen4) -> Result<()> {
     if !super::unified_decode::present(m)
         || m.dynamic_batch_kernels["flash_decode/begin/k0"].capacity
             != super::unified_decode::COMPUTATION_CAPACITY
@@ -52,19 +54,19 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
         .batch_layout
         .as_ref()
         .ok_or("Missing Flash batch layout")?;
-    if layout.hidden != 2560
+    if layout.hidden != g.hidden
         || layout.layers
-            != (0..48)
+            != (0..g.layers)
                 .map(|i| {
-                    if i % 4 == 3 {
+                    if g.is_attention(i) {
                         "full_attention".into()
                     } else {
                         "linear_attention".into()
                     }
                 })
                 .collect::<Vec<String>>()
-        || layout.row_strides.get("M1_Embedding") != Some(&5120)
-        || layout.row_strides.get("M1_Ple") != Some(&5120)
+        || layout.row_strides.get("M1_Embedding") != Some(&(2 * g.hidden))
+        || layout.row_strides.get("M1_Ple") != Some(&(2 * g.hidden))
         || layout.row_strides.get("Logits") != Some(&(m.vocab * 4))
         || layout.row_strides.get("Selected") != Some(&8)
     {
@@ -78,11 +80,11 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
                 .find(|b| b.name == POINTERS)
                 .is_none_or(|b| {
                     b.dtype != crate::artifact::Dtype::U64
-                        || { b.shape != [128 * (48 * columns.len() + 10)] }
+                        || { b.shape != [128 * (g.layers * columns.len() + 10)] }
                         || b.data.is_some()
                 })
             || columns.iter().any(|name| {
-                !(0..48).any(|layer| {
+                !(0..g.layers).any(|layer| {
                     let target = private_role(name, layer);
                     m.buffers
                         .iter()
@@ -99,7 +101,7 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
     } else if m.buffers.iter().any(|b| b.name == POINTERS) {
         return Err("Flash private address table needs column identities".into());
     }
-    super::unified_decode::register(m)
+    super::unified_decode::register(m, g)
 }
 
 fn private_role(column: &str, layer: usize) -> String {
@@ -112,6 +114,7 @@ fn private_role(column: &str, layer: usize) -> String {
 pub(super) fn state_bindings(
     m: &Manifest,
     segments: &[BatchSegment],
+    g: &super::geometry::Qwen4,
 ) -> Result<orinfer_model_sdk::packet::StateBindings> {
     let Some(layout) = &m.batch_layout else {
         return Ok(vec![]);
@@ -122,13 +125,13 @@ pub(super) fn state_bindings(
     if segments.iter().any(|s| s.tokens != 1) {
         super::mixed::validate_segments(m, segments)?;
         let decoders: Vec<_> = segments.iter().filter(|s| s.tokens == 1).cloned().collect();
-        return state_bindings(m, &decoders);
+        return state_bindings(m, &decoders, g);
     }
     // A prefill-only packet clears every decoder pointer in the shared table.
     if !segments.is_empty() {
         crate::packet::Rows::packet(segments, 128, 128)?;
     }
-    let roles = crate::packet::layer_roles(m, 48, &layout.state_columns, |role, layer| {
+    let roles = crate::packet::layer_roles(m, g.layers, &layout.state_columns, |role, layer| {
         [private_role(role, layer)]
     });
     let rows = super::unified_decode::CAPACITY;
@@ -148,15 +151,23 @@ pub(super) fn state_bindings(
     result.extend(crate::packet::private_bindings(segments, rows, &io));
     Ok(result)
 }
-pub(super) fn plan(m: &Manifest, segments: &[BatchSegment]) -> Result<Vec<Invocation>> {
+pub(super) fn plan(
+    m: &Manifest,
+    segments: &[BatchSegment],
+    g: &super::geometry::Qwen4,
+) -> Result<Vec<Invocation>> {
     if segments.iter().any(|s| s.tokens != 1) {
-        return super::mixed::plan(m, segments);
+        return super::mixed::plan(m, segments, g);
     }
     crate::packet::Rows::packet(segments, 128, 128)?;
-    unified_plan(m, segments)
+    unified_plan(m, segments, g)
 }
 
-fn unified_plan(m: &Manifest, segments: &[BatchSegment]) -> Result<Vec<Invocation>> {
+fn unified_plan(
+    m: &Manifest,
+    segments: &[BatchSegment],
+    g: &super::geometry::Qwen4,
+) -> Result<Vec<Invocation>> {
     use super::unified_decode::PREFIX;
     let rows = m
         .row_execution
@@ -189,9 +200,10 @@ fn unified_plan(m: &Manifest, segments: &[BatchSegment]) -> Result<Vec<Invocatio
     };
     append_rows(&mut out, "flash_decode/packet/inputs")?;
     append_rows(&mut out, &format!("{PREFIX}/begin"))?;
-    for layer in 0..48 {
-        if layer == 1 {
-            append_rows(&mut out, &format!("{PREFIX}/layer1/ple"))?;
+    let ple_layer = g.ple_layers.first().copied();
+    for layer in 0..g.layers {
+        if Some(layer) == ple_layer {
+            append_rows(&mut out, &format!("{PREFIX}/layer{layer}/ple"))?;
             append_private(&mut out, "flash_decode_ple")?;
         }
         append_rows(&mut out, &format!("{PREFIX}/layer{layer}/pre"))?;

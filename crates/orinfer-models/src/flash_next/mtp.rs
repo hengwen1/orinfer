@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-pub(super) fn build(manifest: &mut Manifest) -> Result<()> {
+pub(super) fn build(manifest: &mut Manifest, g: &super::geometry::Qwen4) -> Result<()> {
     let Some(spec) = manifest.mtp.clone() else {
         return Ok(());
     };
@@ -60,13 +60,13 @@ pub(super) fn build(manifest: &mut Manifest) -> Result<()> {
             return Err("Unknown Flash verification program".into());
         }
         let mut commit = vec![];
-        for layer in 0..48 {
+        for layer in 0..g.layers {
             commit.extend(section(
                 "causal_rows/restore",
                 &format!("layer{layer}"),
-                if layer == 1 {
+                if Some(layer) == g.ple_layers.first().copied() {
                     3
-                } else if layer % 4 == 3 {
+                } else if g.is_attention(layer) {
                     1
                 } else {
                     2
@@ -84,9 +84,10 @@ pub(super) fn build(manifest: &mut Manifest) -> Result<()> {
         }
         programs.insert(name.clone(), section(&name, "body", 1, None));
     }
+    let pending = format!("State_{}_pending", g.mtp_layer());
     for (program, source, destination) in [
-        ("mtp_snapshot", "State_48_pending", "DraftPendingSaved"),
-        ("mtp_restore_draft", "DraftPendingSaved", "State_48_pending"),
+        ("mtp_snapshot", pending.as_str(), "DraftPendingSaved"),
+        ("mtp_restore_draft", "DraftPendingSaved", pending.as_str()),
     ] {
         programs.insert(
             program.into(),
@@ -108,7 +109,7 @@ pub(super) fn build(manifest: &mut Manifest) -> Result<()> {
                 buffers: kv
                     .buffers
                     .keys()
-                    .filter(|n| !n.starts_with("State_48_"))
+                    .filter(|n| !n.starts_with(&format!("State_{}_", g.mtp_layer())))
                     .cloned()
                     .chain([super::plan::score_role(8, "Verify")])
                     .collect(),
@@ -125,7 +126,7 @@ pub(super) fn build(manifest: &mut Manifest) -> Result<()> {
                 buffers: kv
                     .buffers
                     .keys()
-                    .filter(|n| n.starts_with("State_48_"))
+                    .filter(|n| n.starts_with(&format!("State_{}_", g.mtp_layer())))
                     .cloned()
                     .chain([super::plan::score_role(512, "Draft")])
                     .collect(),
@@ -141,7 +142,7 @@ pub(super) fn build(manifest: &mut Manifest) -> Result<()> {
             buffers: kv
                 .buffers
                 .keys()
-                .filter(|n| n.starts_with("State_48_"))
+                .filter(|n| n.starts_with(&format!("State_{}_", g.mtp_layer())))
                 .cloned()
                 .chain([super::plan::score_role(1, "Draft")])
                 .collect(),

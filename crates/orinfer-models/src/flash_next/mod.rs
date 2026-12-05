@@ -27,6 +27,7 @@ struct Flash {
     manifest: Manifest,
     inputs: inputs::Inputs,
     operands: crate::packet::Operands,
+    geometry: geometry::Qwen4,
 }
 impl Adapter for Flash {
     fn prefetch_inputs(&self, tokens: &[u32], history: &[u32]) {
@@ -41,11 +42,21 @@ impl Adapter for Flash {
         let result = match operation {
             packet::BatchOperation::Ordinary => self.batch(segments, include_plan),
             packet::BatchOperation::Verification => {
-                let plan = mixed::verification_plan(&self.manifest, segments, include_plan)?;
+                let plan = mixed::verification_plan(
+                    &self.manifest,
+                    segments,
+                    include_plan,
+                    &self.geometry,
+                )?;
                 Ok((plan, vec![]))
             }
             packet::BatchOperation::MixedVerification => {
-                let plan = mixed::mixed_verification_plan(&self.manifest, segments, include_plan)?;
+                let plan = mixed::mixed_verification_plan(
+                    &self.manifest,
+                    segments,
+                    include_plan,
+                    &self.geometry,
+                )?;
                 Ok((plan, vec![]))
             }
             packet::BatchOperation::MixedRows { prefills } => {
@@ -54,6 +65,7 @@ impl Adapter for Flash {
                     segments,
                     usize::from(prefills),
                     include_plan,
+                    &self.geometry,
                 )?;
                 Ok((plan, vec![]))
             }
@@ -61,7 +73,13 @@ impl Adapter for Flash {
             | packet::BatchOperation::Warm
             | packet::BatchOperation::DraftHead
             | packet::BatchOperation::WarmHead => {
-                let plan = draft_batch::plan(&self.manifest, segments, operation, include_plan)?;
+                let plan = draft_batch::plan(
+                    &self.manifest,
+                    segments,
+                    operation,
+                    include_plan,
+                    &self.geometry,
+                )?;
                 Ok((plan, vec![]))
             }
             packet::BatchOperation::Commit => {
@@ -205,11 +223,11 @@ impl Adapter for Flash {
     fn batch(&self, segments: &[BatchSegment], include_plan: bool) -> Result<packet::BatchPlan> {
         Ok((
             if include_plan {
-                batching::plan(&self.manifest, segments)?
+                batching::plan(&self.manifest, segments, &self.geometry)?
             } else {
                 vec![]
             },
-            batching::state_bindings(&self.manifest, segments)?,
+            batching::state_bindings(&self.manifest, segments, &self.geometry)?,
         ))
     }
 }
@@ -247,7 +265,9 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
             return Err(format!("Unsupported Flash quantization_config.{key}"));
         }
     }
-    vision::validate(&request)?;
+    let geometry = geometry::Qwen4::read(&request)?;
+    geometry.validate()?;
+    vision::validate(&request, &geometry)?;
     let mut signature =
         serde_json::json!({"text":text,"quantization":request.config["quantization_config"]});
     if request.metadata.vision.is_some() {
@@ -285,18 +305,30 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
     {
         return Err("Flash requires shared target/draft rows and dynamic causal state".into());
     }
-    plan::build(&mut request.metadata, &request.prefill_profiles)?;
+    // One checkpoint-derived geometry drives every recipe below. Modules must
+    // read shapes and layer counts from it, never restate them.
+    plan::build(&mut request.metadata, &request.prefill_profiles, &geometry)?;
     let exhaustive = request.verify_weights || request.build_bindings;
     if exhaustive {
-        q4::validate(&request.metadata)?;
+        q4::validate(&request.metadata, &geometry)?;
     }
     q4::prerequisites(&mut request.metadata, &request.kernel_contracts)?;
     experts::build(&mut request.metadata, &request.kernel_contracts)?;
-    hc::build(&mut request.metadata, &request.kernel_contracts, exhaustive)?;
+    hc::build(
+        &mut request.metadata,
+        &request.kernel_contracts,
+        exhaustive,
+        &geometry,
+    )?;
     routing::build(&mut request.metadata, &request.kernel_contracts, exhaustive)?;
-    decode_fusions::build(&mut request.metadata, &request.kernel_contracts, exhaustive)?;
-    parallel::build(&mut request.metadata, &request.kernel_contracts)?;
-    plan::stages(&mut request.metadata, &request.operands)?;
+    decode_fusions::build(
+        &mut request.metadata,
+        &request.kernel_contracts,
+        exhaustive,
+        &geometry,
+    )?;
+    parallel::build(&mut request.metadata, &request.kernel_contracts, &geometry)?;
+    plan::stages(&mut request.metadata, &request.operands, &geometry)?;
     crate::packet::register_indirect(&mut request.metadata);
 
     let manifest = &mut request.metadata;
@@ -335,6 +367,7 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
     let variants = row_variants::build(
         &request.kernel_contracts,
         exhaustive.then_some(manifest.buffers.as_slice()),
+        &geometry,
     )?;
     manifest.row_execution = Some(orinfer_model_sdk::operators::rows::RowExecution {
         capacity: 4096,
@@ -396,14 +429,14 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
             vec![]
         };
     }
-    unified_decode::configure(&mut request.metadata, &request.kernel_contracts)?;
+    unified_decode::configure(&mut request.metadata, &request.kernel_contracts, &geometry)?;
     causal_rows::configure(&mut request.metadata)?;
     vision::configure(&mut request.metadata)?;
     // Row construction also creates complete verification programs. Fuse only
     // after every alias exists so none can reintroduce replaced producers.
     auxiliary::build(&mut request.metadata, &request.kernel_contracts)?;
     parallel::build_rows(&mut request.metadata, &request.kernel_contracts)?;
-    let expert_banks = experts::banks(&request.metadata, &request.kernel_contracts)?;
+    let expert_banks = experts::banks(&request.metadata, &request.kernel_contracts, &geometry)?;
     let inputs = inputs::Inputs::open(
         &request.model_root,
         request
@@ -423,6 +456,7 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
             manifest: metadata,
             inputs,
             operands: request.operands,
+            geometry: geometry.clone(),
         }),
         created,
     ))

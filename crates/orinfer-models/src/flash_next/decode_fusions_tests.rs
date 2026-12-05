@@ -1,7 +1,12 @@
 use super::*;
+
+fn g() -> super::super::geometry::Qwen4 {
+    super::super::geometry::Qwen4::flash_next_fixture()
+}
+
 use crate::artifact::Argument;
 fn offline(manifest: &mut Manifest, kernels: &[Kernel]) -> Result<()> {
-    build(manifest, kernels, true)
+    build(manifest, kernels, true, &g())
 }
 #[test]
 fn in_place_history_removes_only_the_validated_private_copy() {

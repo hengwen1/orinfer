@@ -8,17 +8,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Creation receives storage contracts before kernels are attached. Derive
 /// precision variants from roles, never from package kernel enumeration.
-pub(super) fn validate(manifest: &Manifest) -> Result<()> {
+pub(super) fn validate(manifest: &Manifest, g: &super::geometry::Qwen4) -> Result<()> {
     let storage = Storage::new(&manifest.buffers);
+    let hidden = g.hidden;
+    // QSA packs query and output-gate as two `heads * head_dim` halves; GDN
+    // packs QKV as `2 * Q|K + V` and Z as `V`.
+    let qsa = g.qsa_width();
+    let gdn_qkv = g.conv_channels();
+    let gdn_z = g.gdn_v_width();
     let mut matrices: Vec<(String, usize, usize, bool)> =
-        vec![("Q4_output".to_owned(), 248320, 2560, true)];
-    for layer in 0..48 {
-        if layer % 4 == 3 {
-            matrices.push((format!("Q4_blk.{layer}.attn_q"), 12288, 2560, true));
+        vec![("Q4_output".to_owned(), g.vocab, hidden, true)];
+    for layer in 0..g.layers {
+        if g.is_attention(layer) {
+            matrices.push((format!("Q4_blk.{layer}.attn_q"), 2 * qsa, hidden, true));
         } else {
-            matrices.push((format!("Q4_blk.{layer}.attn_gate"), 6144, 2560, true));
+            matrices.push((format!("Q4_blk.{layer}.attn_gate"), gdn_z, hidden, true));
             // QKV and Z deliberately share the Z sign vector.
-            matrices.push((format!("Q4_blk.{layer}.attn_qkv"), 10240, 2560, false));
+            matrices.push((format!("Q4_blk.{layer}.attn_qkv"), gdn_qkv, hidden, false));
         }
     }
     let has_q4_out_proj = storage.names().any(|n| {
@@ -26,12 +32,10 @@ pub(super) fn validate(manifest: &Manifest) -> Result<()> {
             && (n.ends_with(".ssm_out_packed") || n.ends_with(".attn_output_packed"))
     });
     if has_q4_out_proj {
-        for layer in 0..48 {
-            let role = if layer % 4 == 3 {
-                "attn_output"
-            } else {
-                "ssm_out"
-            };
+        for layer in 0..g.layers {
+            let attention = g.is_attention(layer);
+            let role = if attention { "attn_output" } else { "ssm_out" };
+            let inputs = if attention { qsa } else { gdn_z };
             let w8_weight = format!("W_blk.{layer}.{role}.weight_weight");
             let w8_scale = format!("W_blk.{layer}.{role}.weight_scale");
             if storage.names().any(|n| n == w8_weight || n == w8_scale) {
@@ -39,7 +43,7 @@ pub(super) fn validate(manifest: &Manifest) -> Result<()> {
                     "Duplicate resident W8 and Q4 banks for blk.{layer}.{role}"
                 ));
             }
-            matrices.push((format!("Q4_blk.{layer}.{role}"), 2560, 6144, true));
+            matrices.push((format!("Q4_blk.{layer}.{role}"), hidden, inputs, true));
         }
     }
     let has_q4_shexp = storage.names().any(|n| {
@@ -49,11 +53,11 @@ pub(super) fn validate(manifest: &Manifest) -> Result<()> {
                 || n.ends_with(".ffn_down_shexp_packed"))
     });
     if has_q4_shexp {
-        for layer in 0..48 {
+        for layer in 0..g.layers {
             for (role, outputs, inputs, has_signs) in [
-                ("ffn_gate_shexp", 640, 2560, true),
-                ("ffn_up_shexp", 640, 2560, false),
-                ("ffn_down_shexp", 2560, 640, true),
+                ("ffn_gate_shexp", g.shared, hidden, true),
+                ("ffn_up_shexp", g.shared, hidden, false),
+                ("ffn_down_shexp", hidden, g.shared, true),
             ] {
                 let w8_weight = format!("W_blk.{layer}.{role}.weight_weight");
                 let w8_scale = format!("W_blk.{layer}.{role}.weight_scale");

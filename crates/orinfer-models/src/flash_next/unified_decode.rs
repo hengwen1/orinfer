@@ -17,7 +17,7 @@ pub(super) fn present(m: &Manifest) -> bool {
         .contains_key("flash_decode/begin/k0")
 }
 
-pub(super) fn register(m: &mut Manifest) -> Result<()> {
+pub(super) fn register(m: &mut Manifest, geometry: &super::geometry::Qwen4) -> Result<()> {
     let layout = m.batch_layout.as_ref().ok_or("Missing decode row layout")?;
     if layout.state_columns.is_empty() || m.state_pointer_table.is_none() {
         return Err("Unified decode needs request-private address bindings".into());
@@ -38,7 +38,7 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
             return Err("Invalid canonical decode row arena".into());
         }
     }
-    for (section, count) in super::batching::stages() {
+    for (section, count) in super::batching::stages(geometry) {
         if section.ends_with("/private") {
             continue;
         }
@@ -90,12 +90,16 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
         return Err("Missing compiled decode row selections".into());
     }
     m.programs.insert("flash_decode/local".into(), local);
-    super::mixed::register(m)
+    super::mixed::register(m, geometry)
 }
 
-pub(super) fn configure(m: &mut Manifest, kernels: &[crate::artifact::Kernel]) -> Result<()> {
+pub(super) fn configure(
+    m: &mut Manifest,
+    kernels: &[crate::artifact::Kernel],
+    geometry: &super::geometry::Qwen4,
+) -> Result<()> {
     m.programs.remove("flash_decode/local");
-    super::draft_rows::configure(m)?;
+    super::draft_rows::configure(m, geometry)?;
     for kernel in kernels
         .iter()
         .filter(|k| k.symbol == "rows_gdn_conv_kernel")

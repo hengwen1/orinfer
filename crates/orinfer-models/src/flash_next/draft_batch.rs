@@ -12,6 +12,7 @@ pub(super) fn plan(
     segments: &[BatchSegment],
     operation: BatchOperation,
     include_plan: bool,
+    g: &super::geometry::Qwen4,
 ) -> Result<Vec<Invocation>> {
     let is_warm = matches!(operation, BatchOperation::Warm | BatchOperation::WarmHead);
     let body = operation != BatchOperation::DraftHead;
@@ -74,9 +75,9 @@ pub(super) fn plan(
     let hidden = "DraftRows_Hidden".to_owned();
     // Initialize only live scratch rows, without touching request state.
     for (name, stride) in if body {
-        vec![(&embedding, 5120), (&condition, 20480)]
+        vec![(&embedding, 2 * g.hidden), (&condition, 2 * g.hc_width())]
     } else {
-        vec![(&hidden, 20480)]
+        vec![(&hidden, 2 * g.hc_width())]
     } {
         push(
             &mut out,
@@ -90,7 +91,7 @@ pub(super) fn plan(
     }
     for (lane, segment) in segments.iter().enumerate() {
         if body {
-            for operation in super::draft_rows::causal_begin(m, segment.tokens, is_warm) {
+            for operation in super::draft_rows::causal_begin(m, segment.tokens, is_warm, g) {
                 let launch = if let Operation::Kernel { name } = &operation {
                     Some(
                         m.dynamic_batch_kernels
@@ -113,12 +114,12 @@ pub(super) fn plan(
                 (
                     "DraftM512_Embedding".to_owned(),
                     &embedding,
-                    segment.tokens * 5120,
+                    segment.tokens * 2 * g.hidden,
                 ),
                 (
                     "DraftM512_Condition".to_owned(),
                     &condition,
-                    segment.tokens * 20480,
+                    segment.tokens * 2 * g.hc_width(),
                 ),
             ] {
                 push(
@@ -131,7 +132,7 @@ pub(super) fn plan(
         } else {
             push(
                 &mut out,
-                copy("DraftM1_Condition", &hidden, 20480),
+                copy("DraftM1_Condition", &hidden, 2 * g.hc_width()),
                 Some(segment.slot),
                 BTreeMap::from([(hidden.clone(), row(&hidden, lane)?)]),
             );
@@ -198,7 +199,7 @@ pub(super) fn plan(
                 let endpoint = offsets[lane] + segment.tokens - 1;
                 push(
                     &mut out,
-                    copy(&hidden, "DraftM1_Condition", 20480),
+                    copy(&hidden, "DraftM1_Condition", 2 * g.hc_width()),
                     Some(segment.slot),
                     BTreeMap::from([(hidden.clone(), row(&hidden, endpoint)?)]),
                 );
@@ -206,7 +207,7 @@ pub(super) fn plan(
             for (lane, segment) in segments.iter().enumerate() {
                 push(
                     &mut out,
-                    copy("DraftM1_Condition", &hidden, 20480),
+                    copy("DraftM1_Condition", &hidden, 2 * g.hc_width()),
                     Some(segment.slot),
                     BTreeMap::from([(hidden.clone(), row(&hidden, lane)?)]),
                 );
@@ -230,7 +231,7 @@ pub(super) fn plan(
             (&logits, spec.draft_logits.as_str(), m.vocab * 4, 0),
             (&pairs, spec.token.as_str(), 4, 0),
             (&pairs, spec.status.as_str(), 4, 4),
-            (&hidden, "DraftM1_Condition", 20480, 0),
+            (&hidden, "DraftM1_Condition", 2 * g.hc_width(), 0),
         ] {
             if !head && source != &hidden {
                 continue;

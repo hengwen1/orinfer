@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const RESIDUAL: &str = "FlashMixedResidual";
 const HEAD_RESIDUAL: &str = "FlashMixedHeadResidual";
 
-pub(super) fn register(m: &mut Manifest) -> Result<()> {
+pub(super) fn register(m: &mut Manifest, g: &super::geometry::Qwen4) -> Result<()> {
     let layout = m.batch_layout.as_ref().ok_or("Missing Flash layout")?;
     if layout.profiles.is_empty() {
         if !m.prefill_batch_profiles.is_empty() {
@@ -37,11 +37,15 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
         || m.buffers
             .iter()
             .find(|b| b.name == RESIDUAL)
-            .is_none_or(|b| b.data.is_some() || b.bytes().ok() != Some(1024 * 20480))
+            .is_none_or(|b| {
+                b.data.is_some()
+                    || b.bytes().ok()
+                        != Some(1024 * g.hc_width() * crate::artifact::Dtype::F16.bytes())
+            })
     {
         return Err("Invalid Flash mixed causal/row layout".into());
     }
-    super::causal_rows::register(m);
+    super::causal_rows::register(m, g);
     Ok(())
 }
 
@@ -73,11 +77,12 @@ pub(super) fn mixed_rows_plan(
     segments: &[BatchSegment],
     prefills: usize,
     include_plan: bool,
+    g: &super::geometry::Qwen4,
 ) -> Result<Vec<Invocation>> {
     if prefills == 0 || prefills >= segments.len() {
         return Err("Invalid mixed role boundary".into());
     }
-    plan_kind(m, segments, Kind::MixedRows(prefills), include_plan)
+    plan_kind(m, segments, Kind::MixedRows(prefills), include_plan, g)
 }
 
 fn append(
@@ -98,22 +103,28 @@ fn append(
     Ok(())
 }
 
-pub(super) fn plan(m: &Manifest, segments: &[BatchSegment]) -> Result<Vec<Invocation>> {
-    plan_kind(m, segments, Kind::Ordinary, true)
+pub(super) fn plan(
+    m: &Manifest,
+    segments: &[BatchSegment],
+    g: &super::geometry::Qwen4,
+) -> Result<Vec<Invocation>> {
+    plan_kind(m, segments, Kind::Ordinary, true, g)
 }
 
 pub(super) fn verification_plan(
     m: &Manifest,
     segments: &[BatchSegment],
     include_plan: bool,
+    g: &super::geometry::Qwen4,
 ) -> Result<Vec<Invocation>> {
-    plan_kind(m, segments, Kind::Verification, include_plan)
+    plan_kind(m, segments, Kind::Verification, include_plan, g)
 }
 
 pub(super) fn mixed_verification_plan(
     m: &Manifest,
     segments: &[BatchSegment],
     include_plan: bool,
+    g: &super::geometry::Qwen4,
 ) -> Result<Vec<Invocation>> {
     if !m
         .mtp
@@ -122,7 +133,7 @@ pub(super) fn mixed_verification_plan(
     {
         return Err("Package lacks mixed prefill/verification".into());
     }
-    plan_kind(m, segments, Kind::MixedVerification, include_plan)
+    plan_kind(m, segments, Kind::MixedVerification, include_plan, g)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +149,7 @@ fn plan_kind(
     segments: &[BatchSegment],
     kind: Kind,
     include_plan: bool,
+    g: &super::geometry::Qwen4,
 ) -> Result<Vec<Invocation>> {
     let explicit_verify: BTreeSet<_> = match kind {
         Kind::MixedRows(n) => segments[n..].iter().map(|s| s.slot).collect(),
@@ -302,7 +314,7 @@ fn plan_kind(
             RESIDUAL.into(),
             BufferView {
                 buffer: "FlashDecode_Residual".into(),
-                offset: start * 20480,
+                offset: start * g.hc_width() * crate::artifact::Dtype::F16.bytes(),
             },
         );
         for (source, destination) in [
@@ -314,7 +326,7 @@ fn plan_kind(
                 Operation::Copy {
                     source,
                     destination,
-                    bytes: s.tokens * 5120,
+                    bytes: s.tokens * 2 * g.hidden,
                 },
                 Some(s.slot),
                 &views,
@@ -327,15 +339,16 @@ fn plan_kind(
         super::rows::append(m, out, program, rows.total, None, &empty)
     };
     append_body(&mut out, &format!("{prefix}/begin"))?;
-    for layer in 0..48 {
-        if layer == 1 {
-            append_body(&mut out, &format!("{prefix}/layer1/ple"))?;
+    let ple_layer = g.ple_layers.first().copied();
+    for layer in 0..g.layers {
+        if Some(layer) == ple_layer {
+            append_body(&mut out, &format!("{prefix}/layer{layer}/ple"))?;
             for (s, (_, _, views)) in segments.iter().zip(&starts) {
                 super::rows::append(
                     m,
                     &mut out,
                     &format!(
-                        "causal_rows/{}/layer1/ple",
+                        "causal_rows/{}/layer{layer}/ple",
                         if verified(s) { "verify" } else { "target" }
                     ),
                     s.tokens,
@@ -409,7 +422,7 @@ fn plan_kind(
                         Operation::Copy {
                             source: format!("M{}_HistoryOut", if verified(s) { 8 } else { 4096 }),
                             destination: format!("State_{layer}_conv"),
-                            bytes: 61440,
+                            bytes: g.taps * g.conv_channels() * crate::artifact::Dtype::F16.bytes(),
                         },
                         Some(s.slot),
                         &empty,
@@ -461,19 +474,27 @@ fn plan_kind(
                 crate::packet::view(
                     "FlashDecode_Residual",
                     first + if verified(s) { 0 } else { s.tokens - 1 },
-                    20480,
+                    g.hc_width() * crate::artifact::Dtype::F16.bytes(),
                 )?,
             ),
             (
                 HEAD_RESIDUAL.into(),
-                crate::packet::view(HEAD_RESIDUAL, head_lane, 20480)?,
+                crate::packet::view(
+                    HEAD_RESIDUAL,
+                    head_lane,
+                    g.hc_width() * crate::artifact::Dtype::F16.bytes(),
+                )?,
             ),
         ]);
         out.push(invoke(
             Operation::Copy {
                 source: RESIDUAL.into(),
                 destination: HEAD_RESIDUAL.into(),
-                bytes: if verified(s) { s.tokens * 20480 } else { 20480 },
+                bytes: if verified(s) {
+                    s.tokens * g.hc_width() * crate::artifact::Dtype::F16.bytes()
+                } else {
+                    g.hc_width() * crate::artifact::Dtype::F16.bytes()
+                },
             },
             Some(s.slot),
             &copy,

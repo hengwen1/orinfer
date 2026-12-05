@@ -61,7 +61,11 @@ fn endpoints(
         .collect()
 }
 
-pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel]) -> Result<()> {
+pub(super) fn build(
+    manifest: &mut Manifest,
+    kernels: &[Kernel],
+    g: &super::geometry::Qwen4,
+) -> Result<()> {
     manifest.graph_branches.clear();
     if !kernels
         .iter()
@@ -75,7 +79,7 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel]) -> Result<()> {
         .ok_or("Missing decode program")?;
     let catalog = contracts::kernels(kernels);
     let mut regions = Vec::new();
-    for layer in 0..48 {
+    for layer in 0..g.layers {
         let prefix = format!("decode/layer{layer}/");
         let exact = |weight: &str| {
             let candidates = ops.iter().enumerate().filter_map(|(i, op)| match op {

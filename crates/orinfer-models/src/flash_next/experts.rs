@@ -103,13 +103,17 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn banks(manifest: &Manifest, kernels: &[Kernel]) -> Result<Vec<ExpertBank>> {
+pub(super) fn banks(
+    manifest: &Manifest,
+    kernels: &[Kernel],
+    g: &super::geometry::Qwen4,
+) -> Result<Vec<ExpertBank>> {
     let buffers: BTreeMap<_, _> = manifest
         .buffers
         .iter()
         .map(|b| (b.name.as_str(), b))
         .collect();
-    let mut banks = (0..48)
+    let mut banks = (0..g.layers)
         .map(|layer| {
             let buffers_for_layer = ["ffn_gate_up_exps", "ffn_down_exps"]
                 .into_iter()

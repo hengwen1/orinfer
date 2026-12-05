@@ -1,4 +1,10 @@
 use super::*;
+
+/// Flash Next geometry for the recipe's own fixtures.
+fn g() -> super::super::geometry::Qwen4 {
+    super::super::geometry::Qwen4::flash_next_fixture()
+}
+
 use crate::artifact::Argument;
 fn contract(name: &str, args: &[&str]) -> Kernel {
     let asset = serde_json::json!({"file":"test.cubin","sha256":"0".repeat(64)});
@@ -244,7 +250,7 @@ fn optional_q4_out_proj_enforces_single_resident_bank() {
         }
     }
     // Baseline without Q4 ssm_out/attn_output passes.
-    validate(&m).unwrap();
+    validate(&m, &g()).unwrap();
     // Adding all 48 Q4 ssm_out/attn_output banks passes.
     for layer in 0..48 {
         let role = if layer % 4 == 3 {
@@ -268,12 +274,16 @@ fn optional_q4_out_proj_enforces_single_resident_bank() {
             vec![6144],
         ));
     }
-    validate(&m).unwrap();
+    validate(&m, &g()).unwrap();
     // Retaining a duplicate W8 bank must be rejected.
     m.buffers.push(weight_buf(
         "W_blk.0.ssm_out.weight_weight".into(),
         Dtype::I8,
         vec![2560, 6144],
     ));
-    assert!(validate(&m).unwrap_err().contains("Duplicate resident"));
+    assert!(
+        validate(&m, &g())
+            .unwrap_err()
+            .contains("Duplicate resident")
+    );
 }

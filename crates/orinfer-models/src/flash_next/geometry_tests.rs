@@ -117,3 +117,56 @@ fn unrepresentable_geometry_is_rejected() {
     text["ple_layer_ids"] = serde_json::json!([0]);
     assert!(Qwen4::read(&request(text)).is_err());
 }
+
+#[test]
+fn flash_next_fixture_matches_the_decode_fixture() {
+    let g = Qwen4::flash_next_fixture();
+    assert_eq!(g.hidden, 2560);
+    assert_eq!(g.conv_channels(), 10240);
+    assert_eq!(g.hc_streams, 4);
+    assert_eq!(g.hc_rank, 320);
+    assert_eq!(g.gdn_qk_width(), 2048);
+    assert_eq!(g.gdn_v_width(), 6144);
+}
+
+#[test]
+fn recipe_stages_cover_every_layer_for_both_families() {
+    for (layers, ple_layer) in [(48usize, 1usize), (40, 1)] {
+        let g = if layers == 40 {
+            Qwen4::qwen4_35b_fixture()
+        } else {
+            Qwen4::flash_next_fixture()
+        };
+        assert_eq!(g.layers, layers);
+        let stages = crate::flash_next::batching::stages(&g);
+        let pre: Vec<_> = stages
+            .iter()
+            .filter(|(name, _)| name.contains("/pre"))
+            .collect();
+        assert_eq!(
+            pre.len(),
+            layers,
+            "{layers}-layer recipe must cover every layer"
+        );
+        let ple: Vec<_> = stages.iter().filter(|(n, _)| n.ends_with("/ple")).collect();
+        assert_eq!(ple.len(), 1, "exactly one PLE section");
+        assert_eq!(ple[0].0, format!("layer{ple_layer}/ple"));
+        // Private sections differ by mixer: QSA layers hold KV/index state.
+        for (name, count) in &stages {
+            let Some(rest) = name.strip_prefix("layer") else {
+                continue;
+            };
+            let layer: usize = rest.split('/').next().unwrap().parse().unwrap();
+            if name.ends_with("/private") {
+                let want = if g.is_attention(layer) {
+                    19
+                } else if Some(layer) == g.ple_layers.first().copied() {
+                    4
+                } else {
+                    2
+                };
+                assert_eq!(*count, want, "{name} private slot count");
+            }
+        }
+    }
+}

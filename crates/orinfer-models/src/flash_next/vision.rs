@@ -7,7 +7,10 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-pub(super) fn validate(request: &CreateRequest) -> Result<()> {
+/// Both Qwen4 families ship the same 27-layer ViT tower.
+const VISION_LAYERS: usize = 27;
+
+pub(super) fn validate(request: &CreateRequest, g: &super::geometry::Qwen4) -> Result<()> {
     let Some(v) = &request.metadata.vision else {
         return Ok(());
     };
@@ -24,7 +27,7 @@ pub(super) fn validate(request: &CreateRequest) -> Result<()> {
     if request.config["text_config"]["rope_parameters"]["mrope_interleaved"] != true
         || request.config["text_config"]["rope_parameters"]["mrope_section"]
             != serde_json::json!([11, 11, 10])
-        || v.hidden != 2560
+        || v.hidden != g.hidden
         || v.pixels != "VPixels"
         || v.grid != "VGrid"
         || v.length != "VLength"
@@ -73,7 +76,7 @@ pub(super) fn register(
             return Err("Unknown Flash vision profile".into());
         }
         let mut ops = section(&program, "begin", 2, None);
-        for layer in 0..27 {
+        for layer in 0..VISION_LAYERS {
             ops.extend(section(&program, &format!("layer{layer}"), 10, None));
         }
         ops.extend(section(&program, "end", 3, None));

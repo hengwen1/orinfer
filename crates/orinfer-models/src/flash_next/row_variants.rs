@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub(super) fn build<Data>(
     kernels: &[Kernel],
     buffers: Option<&[Buffer<Data>]>,
+    g: &super::geometry::Qwen4,
 ) -> Result<BTreeMap<String, Vec<KernelVariant>>> {
     let contracts = super::contracts::kernels(kernels);
     let storage = buffers.map(Storage::new);
@@ -44,12 +45,17 @@ pub(super) fn build<Data>(
             connect(canonical, finish, &[(1, 0)])?;
             connect(kernel, finish, &[(1, 1)])?;
             if let Some(storage) = &storage {
+                let (streams, hidden, rank) = (g.hc_streams, g.hidden, g.hc_rank);
                 storage.check(buffer(kernel, 1)?, Dtype::F32, false, |b| {
-                    Ok(b.shape == [4, 4096, 320])
+                    Ok(b.shape == [streams, 4096, rank])
                 })?;
-                for (index, elements) in [4096 * 10240, 4096 * 320, 320 * 10240]
-                    .into_iter()
-                    .enumerate()
+                for (index, elements) in [
+                    4096 * streams * hidden,
+                    4096 * rank,
+                    rank * streams * hidden,
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     storage.check(buffer(canonical, index)?, Dtype::Bf16, index == 2, |b| {
                         Ok(b.bytes()? == elements * Dtype::Bf16.bytes()
@@ -172,10 +178,22 @@ mod tests {
             kernel(&format!("{slot}/choice/19-93/1/k0"), "A"),
             kernel(&format!("{slot}/choice/94-281/1/k0"), "A"),
         ];
-        let v = build::<()>(&selections, None).unwrap();
+        let v = build::<()>(
+            &selections,
+            None,
+            &super::super::geometry::Qwen4::flash_next_fixture(),
+        )
+        .unwrap();
         assert_eq!((v[slot][0].min_rows, v[slot][0].max_rows), (19, 93));
         assert_eq!((v[slot][1].min_rows, v[slot][1].max_rows), (94, 281));
-        assert!(build::<()>(&selections[1..], None).is_err());
+        assert!(
+            build::<()>(
+                &selections[1..],
+                None,
+                &super::super::geometry::Qwen4::flash_next_fixture()
+            )
+            .is_err()
+        );
     }
     #[test]
     fn hc_stream_pair_checks_workspace_and_endpoints() {
@@ -218,20 +236,53 @@ mod tests {
             buffer("W", Dtype::Bf16, vec![320, 10240], true),
         ];
         let kernels = vec![canonical, partial, finish];
-        let v = build(&kernels, Some(&buffers)).unwrap();
+        let v = build(
+            &kernels,
+            Some(&buffers),
+            &super::super::geometry::Qwen4::flash_next_fixture(),
+        )
+        .unwrap();
         assert_eq!(
             v[slot][0].kernels,
             [format!("{slot}/hc_partials"), format!("{slot}/hc_finish")]
         );
-        assert!(build(&kernels[..2], Some(&buffers)).is_err());
-        assert!(build(&[kernels[0].clone(), kernels[2].clone()], Some(&buffers)).is_err());
+        assert!(
+            build(
+                &kernels[..2],
+                Some(&buffers),
+                &super::super::geometry::Qwen4::flash_next_fixture()
+            )
+            .is_err()
+        );
+        assert!(
+            build(
+                &[kernels[0].clone(), kernels[2].clone()],
+                Some(&buffers),
+                &super::super::geometry::Qwen4::flash_next_fixture(),
+            )
+            .is_err()
+        );
         buffers[0].shape[0] = 3;
-        assert!(build(&kernels, Some(&buffers)).is_err());
+        assert!(
+            build(
+                &kernels,
+                Some(&buffers),
+                &super::super::geometry::Qwen4::flash_next_fixture()
+            )
+            .is_err()
+        );
         buffers[0].shape[0] = 4;
         let mut invalid = kernels.clone();
         invalid[2].args[1] = Argument::Buffer {
             name: "Other".into(),
         };
-        assert!(build(&invalid, Some(&buffers)).is_err());
+        assert!(
+            build(
+                &invalid,
+                Some(&buffers),
+                &super::super::geometry::Qwen4::flash_next_fixture()
+            )
+            .is_err()
+        );
     }
 }

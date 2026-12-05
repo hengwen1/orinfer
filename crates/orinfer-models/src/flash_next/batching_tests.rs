@@ -1,4 +1,10 @@
 use super::*;
+
+/// Flash Next geometry for the recipe's own fixtures.
+fn g() -> super::super::geometry::Qwen4 {
+    super::super::geometry::Qwen4::flash_next_fixture()
+}
+
 use std::collections::BTreeSet;
 fn manifest() -> Manifest {
     let mut m: Manifest = serde_json::from_value(serde_json::json!({
@@ -64,7 +70,7 @@ fn manifest() -> Manifest {
     let variant = format!("{entry}/rows/1-1024");
     m.dynamic_batch_kernels
         .insert(variant.clone(), dynamic(&variant, 1024));
-    register(&mut m).unwrap();
+    register(&mut m, &g()).unwrap();
     m.programs.remove("flash_decode/local");
     m.prefill_plans = vec![crate::model::PrefillPlan {
         chunk_tokens: 4096,
@@ -166,7 +172,7 @@ fn mixed_manifest() -> Manifest {
     ] {
         m.buffers.push(serde_json::from_value(serde_json::json!({"name":name,"dtype":"u8","shape":[bytes],"layout":"native_contiguous","alignment":256,"access":"read_write","data":null})).unwrap());
     }
-    register(&mut m).unwrap();
+    register(&mut m, &g()).unwrap();
     for name in m.programs.values().flatten().filter_map(|op| match op {
         Operation::Kernel { name } if name.starts_with("causal_rows/") => Some(name),
         _ => None,
@@ -206,7 +212,7 @@ fn shared_mixed_body_uses_live_rows_and_gathers_the_common_residual() {
             tokens: 1,
         },
     ];
-    let plan = plan(&m, &segments).unwrap();
+    let plan = plan(&m, &segments, &g()).unwrap();
     assert!(!plan.iter().any(|i|matches!(&i.operation,Operation::Kernel{name} if name.starts_with("flash_mixed_m") || name.starts_with("flash_mixed_head_m"))));
     let begin=plan.iter().find(|i|matches!(&i.operation,Operation::Kernel{name} if name.starts_with("flash_decode/begin/"))).unwrap();
     assert_eq!(begin.launch.as_ref().unwrap().arguments, [(0, 514)]);
@@ -268,7 +274,7 @@ fn mixed_endpoints_use_dynamic_prefill_template_at_segment_extent() {
             tokens: 16,
         },
     ];
-    let plan = plan(&m, &segments).unwrap();
+    let plan = plan(&m, &segments, &g()).unwrap();
     for segment in segments {
         let endpoint = plan
             .iter()
@@ -294,8 +300,8 @@ fn mixed_prefill_and_decode_share_layer_weights_and_gather_only_endpoints() {
         },
         BatchSegment { slot: 3, tokens: 1 },
     ];
-    let plan = plan(&m, &segments).unwrap();
-    let bindings = state_bindings(&m, &segments).unwrap();
+    let plan = plan(&m, &segments, &g()).unwrap();
+    let bindings = state_bindings(&m, &segments, &g()).unwrap();
     assert_eq!(bindings[0], Some((3, "Position".into())));
     assert!(bindings[48..128 * 48].iter().all(Option::is_none));
     for layer in 0..48 {
@@ -347,13 +353,13 @@ fn mixed_decoder_subgroups_share_private_kernels_and_preserve_table_ownership() 
             tokens: 1,
         }))
         .collect();
-        let bindings = state_bindings(&m, &segments).unwrap();
+        let bindings = state_bindings(&m, &segments, &g()).unwrap();
         assert_eq!(bindings.len(), 128 * (48 + 10));
         for lane in 0..count {
             assert_eq!(bindings[lane * 48], Some((20 + lane, "Position".into())));
         }
         assert!(bindings[count * 48..128 * 48].iter().all(Option::is_none));
-        let plan = plan(&m, &segments).unwrap();
+        let plan = plan(&m, &segments, &g()).unwrap();
         let private: Vec<_> = plan.iter().filter(|i| matches!(&i.operation, Operation::Kernel {name} if name.starts_with("flash_decode_state/"))).collect();
         assert_eq!(private.len(), 36 * 3 + 12 * 19);
         assert!(private.iter().all(|i| i.sequence.is_none()));
@@ -387,7 +393,7 @@ fn verification_manifest() -> Manifest {
         capture_program: "mtp_capture".into(),
     }];
     m.mtp.as_mut().unwrap().mixed_verification_tokens = vec![2, 4];
-    super::super::mixed::register(&mut m).unwrap();
+    super::super::mixed::register(&mut m, &g()).unwrap();
     m
 }
 #[test]
@@ -397,7 +403,7 @@ fn causal_mixed_controls_use_live_segment_lengths_and_owners() {
     let marker = "causal_rows/verify/layer0/private/k0";
     m.dynamic_batch_kernels
         .insert(marker.into(), dynamic(marker, 8));
-    super::super::mixed::register(&mut m).unwrap();
+    super::super::mixed::register(&mut m, &g()).unwrap();
     for name in m.programs.values().flatten().filter_map(|op| {
         if let Operation::Kernel { name } = op {
             name.starts_with("causal_rows/").then_some(name)
@@ -422,7 +428,7 @@ fn causal_mixed_controls_use_live_segment_lengths_and_owners() {
             },
             BatchSegment { slot: 3, tokens },
         ];
-        let plan = super::super::mixed::mixed_verification_plan(&m, &segments, true).unwrap();
+        let plan = super::super::mixed::mixed_verification_plan(&m, &segments, true, &g()).unwrap();
         for call in &plan {
             let Operation::Kernel { name } = &call.operation else {
                 continue;
@@ -440,14 +446,14 @@ fn causal_mixed_controls_use_live_segment_lengths_and_owners() {
     layout.segment_tokens = 512;
     layout.profiles = BTreeMap::from([(512, "flash_recurrent".into())]);
     m.prefill_batch_profiles.retain(|p| p.tokens == 1024);
-    super::super::mixed::register(&mut m).unwrap();
+    super::super::mixed::register(&mut m, &g()).unwrap();
     super::super::causal_rows::configure(&mut m).unwrap();
     for tokens in [1, 2, 3, 7, 17, 129, 257, 511, 512] {
         let segments = [
             BatchSegment { slot: 9, tokens },
             BatchSegment { slot: 3, tokens: 2 },
         ];
-        let plan = super::super::mixed::mixed_rows_plan(&m, &segments, 1, true).unwrap();
+        let plan = super::super::mixed::mixed_rows_plan(&m, &segments, 1, true, &g()).unwrap();
         assert!(plan.iter().any(|call| call.sequence==Some(9) && matches!(&call.operation,Operation::Kernel {name} if name=="causal_rows/target/layer0/private/k0")));
         assert!(plan.iter().any(|call| call.sequence==Some(3) && matches!(&call.operation,Operation::Kernel {name} if name=="causal_rows/verify/layer0/private/k0")));
     }
@@ -472,7 +478,7 @@ fn mixed_verification_shares_body_but_keeps_endpoint_ranges_and_commit_private()
             BatchSegment { slot: 6, tokens: 2 },
         ],
     ] {
-        let p = super::super::mixed::mixed_verification_plan(&m, &segments, true).unwrap();
+        let p = super::super::mixed::mixed_verification_plan(&m, &segments, true, &g()).unwrap();
         let mut start = 0;
         let mut head = 0;
         for s in &segments {
@@ -532,7 +538,7 @@ fn mixed_verification_shares_body_but_keeps_endpoint_ranges_and_commit_private()
             }])
             .collect(),
     ] {
-        assert!(super::super::mixed::mixed_verification_plan(&m, &segments, true).is_err());
+        assert!(super::super::mixed::mixed_verification_plan(&m, &segments, true, &g()).is_err());
     }
 }
 #[test]
@@ -542,7 +548,7 @@ fn verification_batches_keep_all_candidate_heads_and_private_commit_factors() {
         BatchSegment { slot: 7, tokens: 4 },
         BatchSegment { slot: 3, tokens: 2 },
     ];
-    let p = super::super::mixed::verification_plan(&m, &segments, true).unwrap();
+    let p = super::super::mixed::verification_plan(&m, &segments, true, &g()).unwrap();
     let copies:Vec<_>=p.iter().filter(|i|matches!(&i.operation,Operation::Copy {destination,..} if destination=="FlashMixedHeadResidual")).collect();
     assert_eq!(copies.len(), 2);
     assert!(matches!(
@@ -583,7 +589,7 @@ fn verification_batches_keep_all_candidate_heads_and_private_commit_factors() {
             .map(|slot| BatchSegment { slot, tokens: 8 })
             .collect(),
     ] {
-        assert!(super::super::mixed::verification_plan(&m, &bad, true).is_err());
+        assert!(super::super::mixed::verification_plan(&m, &bad, true, &g()).is_err());
     }
 }
 #[test]
@@ -629,7 +635,7 @@ fn decode_uses_actual_rows_without_padding_or_per_request_copies() {
                 tokens: 1,
             })
             .collect();
-        let p = plan(&m, &segments).unwrap();
+        let p = plan(&m, &segments, &g()).unwrap();
         assert!(p.iter().all(|i| i.sequence.is_none() && i.views.is_empty()));
         assert!(
             p.iter()
@@ -646,7 +652,7 @@ fn decode_uses_actual_rows_without_padding_or_per_request_copies() {
             matches!(&p.last().unwrap().operation, Operation::Kernel {name} if name=="flash_decode/packet/outputs")
         );
         assert_eq!(p.iter().filter(|i| matches!(&i.operation, Operation::Kernel {name} if name=="flash_decode/begin/k0/rows/1-1024")).count(),1);
-        let bindings = state_bindings(&m, &segments).unwrap();
+        let bindings = state_bindings(&m, &segments, &g()).unwrap();
         for (lane, segment) in segments.iter().enumerate() {
             assert_eq!(bindings[lane * 48], Some((segment.slot, "Position".into())));
             assert_eq!(
@@ -673,7 +679,7 @@ fn invalid_decode_work_and_incomplete_packages_are_rejected() {
             .map(|slot| BatchSegment { slot, tokens: 1 })
             .collect(),
     ] {
-        assert!(plan(&m, &segments).is_err());
+        assert!(plan(&m, &segments, &g()).is_err());
     }
     let mut broken = manifest();
     broken
@@ -682,12 +688,12 @@ fn invalid_decode_work_and_incomplete_packages_are_rejected() {
         .unwrap()
         .row_strides
         .insert("M1_Ple".into(), 20480);
-    assert!(register(&mut broken).is_err());
+    assert!(register(&mut broken, &g()).is_err());
     let mut incomplete = manifest();
     incomplete
         .dynamic_batch_kernels
         .remove("flash_decode/begin/k0");
-    assert!(register(&mut incomplete).is_err());
+    assert!(register(&mut incomplete, &g()).is_err());
 }
 #[test]
 fn old_fixed_capacity_inputs_are_rejected() {
@@ -695,7 +701,7 @@ fn old_fixed_capacity_inputs_are_rejected() {
     m.row_execution = None;
     m.dynamic_batch_kernels.clear();
     m.programs.clear();
-    assert!(register(&mut m).is_err());
+    assert!(register(&mut m, &g()).is_err());
 }
 
 #[test]
@@ -721,7 +727,7 @@ fn request_table_keeps_recurrence_ownership_and_inactive_rows_separate() {
         .find(|b| b.name == POINTERS)
         .unwrap()
         .shape = vec![128 * (48 * 3 + 10)];
-    register(&mut m).unwrap();
+    register(&mut m, &g()).unwrap();
     assert_eq!(m.state_pointer_table.as_ref().unwrap().max_rows, 128);
     for count in [0, 1, 2, 3, 8, 15, 128] {
         let segments: Vec<_> = (0..count)
@@ -730,7 +736,7 @@ fn request_table_keeps_recurrence_ownership_and_inactive_rows_separate() {
                 tokens: 1,
             })
             .collect();
-        let bindings = state_bindings(&m, &segments).unwrap();
+        let bindings = state_bindings(&m, &segments, &g()).unwrap();
         assert_eq!(bindings.len(), 128 * (48 * 3 + 10));
         for layer in 0..48 {
             for (lane, s) in segments.iter().enumerate() {
@@ -753,7 +759,7 @@ fn request_table_keeps_recurrence_ownership_and_inactive_rows_separate() {
         );
     }
     m.batch_layout.as_mut().unwrap().state_columns.swap(0, 1);
-    assert!(register(&mut m).is_err());
+    assert!(register(&mut m, &g()).is_err());
 }
 
 #[test]
@@ -766,6 +772,7 @@ fn prefill_only_packet_clears_previous_decode_owner_bindings() {
             slot: 19,
             tokens: 1,
         }],
+        &g(),
     )
     .unwrap();
     assert!(active.iter().any(Option::is_some));
@@ -778,6 +785,7 @@ fn prefill_only_packet_clears_previous_decode_owner_bindings() {
             },
             BatchSegment { slot: 3, tokens: 7 },
         ],
+        &g(),
     )
     .unwrap();
     assert_eq!(cold.len(), active.len());
