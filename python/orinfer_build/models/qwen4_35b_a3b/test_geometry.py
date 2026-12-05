@@ -134,6 +134,16 @@ class RoleTests(unittest.TestCase):
         ]:
             self.assertEqual(role("mtp.hyper_connection_mixer." + suffix), expected)
 
+    def test_mtp_layer_roles_use_the_text_layer_count(self):
+        self.assertEqual(role("mtp.layers.0.self_attn.q_proj.weight"), "blk.40.attn_q.weight")
+        self.assertEqual(
+            role("mtp.layers.0.mlp.experts.gate_up_proj"), "blk.40.ffn_gate_up_exps.weight"
+        )
+        self.assertEqual(
+            role("model.language_model.layers.39.self_attn.q_proj.weight"),
+            "blk.39.attn_q.weight",
+        )
+
     def test_vision_is_a_separate_namespace(self):
         with self.assertRaises(ValueError):
             role("model.visual.blocks.0.attn.proj.weight")

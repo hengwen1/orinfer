@@ -334,20 +334,22 @@ _MTP_FINAL_HC = {
 }
 
 
-def role(name):
+def role(name, layers=None):
     """Checkpoint tensor name -> native role name.
 
     Text and vision reuse Flash Next's geometry-independent map. The MTP final
     mixer is renamed so it cannot collide with the Main final mixer: both are
     ``[4*H]`` norms and ``[r,4*H]``/``[4*H,r]`` mixes with identical geometry
-    but distinct weights.
+    but distinct weights. The MTP pseudo-layer index is the text layer count
+    (40), never Flash Next's literal 48.
     """
     from orinfer_build.models.flash_next.roles import role as flash_role
 
+    mtp_layer = CONTRACT["supported_text"]["num_hidden_layers"] if layers is None else layers
     prefix = "mtp.hyper_connection_mixer."
     if name.startswith(prefix):
         return _MTP_FINAL_HC[name[len(prefix) :]]
-    return flash_role(name)
+    return flash_role(name, mtp_layer=mtp_layer)
 
 
 def projection_parts(geometry, layer, kind):

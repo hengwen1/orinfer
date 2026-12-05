@@ -46,7 +46,12 @@ ROLES = {
 }
 
 
-def role(name):
+def role(name, *, mtp_layer=48):
+    """Checkpoint tensor -> package role.
+
+    ``mtp_layer`` is the MTP pseudo-layer index, equal to the text layer count:
+    48 for Flash Next, 40 for Qwen4-35B-A3B.
+    """
     if name.startswith("mtp."):
         suffix = name[4:]
         if suffix in (
@@ -57,9 +62,12 @@ def role(name):
         ):
             return suffix
         if suffix.startswith("layers.0."):
-            return role("model.language_model.layers.48." + suffix[len("layers.0.") :])
+            return role(
+                f"model.language_model.layers.{mtp_layer}." + suffix[len("layers.0.") :],
+                mtp_layer=mtp_layer,
+            )
         if suffix.startswith("hyper_connection_mixer."):
-            return role("model.language_model." + suffix)
+            return role("model.language_model." + suffix, mtp_layer=mtp_layer)
         raise ValueError(f"Unsupported Flash Next MTP parameter: {name}")
     if ".ple_embedding." in name:
         return None  # CPU PLE metadata.

@@ -10,7 +10,11 @@ use std::collections::BTreeMap;
 /// Both Qwen4 families ship the same 27-layer ViT tower.
 const VISION_LAYERS: usize = 27;
 
-pub(super) fn validate(request: &CreateRequest, g: &super::geometry::Qwen4) -> Result<()> {
+pub(super) fn validate(
+    request: &CreateRequest,
+    g: &super::geometry::Qwen4,
+    family: &str,
+) -> Result<()> {
     let Some(v) = &request.metadata.vision else {
         return Ok(());
     };
@@ -18,7 +22,7 @@ pub(super) fn validate(request: &CreateRequest, g: &super::geometry::Qwen4) -> R
         "../../../../configs/architecture-contract.json"
     ))
     .map_err(|e| e.to_string())?;
-    let expected = &contract["families"]["flash_next"]["supported_vision"];
+    let expected = &contract["families"][family]["supported_vision"];
     for (key, value) in expected.as_object().ok_or("Missing vision contract")? {
         if &request.config["vision_config"][key] != value {
             return Err(format!("Unsupported Flash vision_config.{key}"));

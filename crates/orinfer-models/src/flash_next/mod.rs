@@ -232,7 +232,14 @@ impl Adapter for Flash {
     }
 }
 pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Built> {
-    if request.config["model_type"] != "qwen4_exp" || request.architecture != "flash_next" {
+    // Both Qwen4 families share one recipe. The checkpoint's model_type selects
+    // the supported-parameter contract; the execution architecture is the same.
+    let family_name = match request.config["model_type"].as_str() {
+        Some("qwen4_exp") => "flash_next",
+        Some("qwen4_moe") => "qwen4_35b_a3b",
+        _ => return Err("Unsupported Flash architecture or precision policy".into()),
+    };
+    if request.architecture != "flash_next" {
         return Err("Unsupported Flash architecture or precision policy".into());
     }
     let contract: serde_json::Value = serde_json::from_str(include_str!(
@@ -240,7 +247,7 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
     ))
     .map_err(|e| e.to_string())?;
     let text = &request.config["text_config"];
-    let family = &contract["families"]["flash_next"];
+    let family = &contract["families"][family_name];
     for (key, expected) in family["supported_text"]
         .as_object()
         .ok_or("Missing Flash contract")?
@@ -267,7 +274,7 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
     }
     let geometry = geometry::Qwen4::read(&request)?;
     geometry.validate()?;
-    vision::validate(&request, &geometry)?;
+    vision::validate(&request, &geometry, family_name)?;
     let mut signature =
         serde_json::json!({"text":text,"quantization":request.config["quantization_config"]});
     if request.metadata.vision.is_some() {
