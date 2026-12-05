@@ -42,6 +42,30 @@ def bf16(data, shape):
     return bits.view(np.float32).reshape(shape)
 
 
+def layer_limit(source, component="text"):
+    """Derive the layer bound from the pinned tensor inventory.
+
+    Flash Next publishes 48 text layers; Qwen4-35B-A3B publishes 40. The
+    converter must never restate either literal, so the bound is recovered
+    from the checkpoint index itself.
+    """
+    if component not in ("text", "mtp"):
+        raise ValueError("Invalid Flash component")
+    prefix = "model.language_model.layers." if component == "text" else "mtp.layers."
+    layers = set()
+    for name in source.weight_map:
+        if not name.startswith(prefix):
+            continue
+        number = name[len(prefix) :].split(".", 1)[0]
+        if number.isdigit():
+            layers.add(int(number))
+    if not layers:
+        raise ValueError("Checkpoint index exposes no layer sections")
+    if layers != set(range(max(layers) + 1)):
+        raise ValueError("Checkpoint layer sections are not contiguous")
+    return max(layers) + 1
+
+
 def task_list(source, *, layers, chunk_experts, component="text"):
     if component not in ("text", "mtp"):
         raise ValueError("Invalid Flash component")
@@ -54,10 +78,11 @@ def task_list(source, *, layers, chunk_experts, component="text"):
             if (
                 t["dtype"] != "BF16"
                 or len(t["shape"]) != 3
-                or t["shape"][0] != 512
+                or t["shape"][0] <= 0
                 or t["shape"][2] % 128
             ):
                 raise ValueError(f"Unexpected original expert bank: {name}")
+            # Expert count is checkpoint geometry (512 Flash Next, 256 Qwen4).
             e, n, k = t["shape"]
             for start in range(0, e, chunk_experts):
                 count = min(chunk_experts, e - start)
@@ -119,7 +144,7 @@ def main():
     p.add_argument("--revision", required=True)
     p.add_argument("--source-dir", type=Path)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--layers", default="0:48")
+    p.add_argument("--layers", help="start:end; defaults to every published layer")
     p.add_argument("--chunk-experts", type=int, default=16)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=20261002)
@@ -129,15 +154,10 @@ def main():
     p.add_argument("--component", choices=("text", "mtp"), default="text")
     p.add_argument("--aux-kind", choices=("original", "int8-row", "e8p-embedding"))
     a = p.parse_args()
-    if not re.fullmatch(r"\d+:\d+", a.layers):
+    if a.layers is not None and not re.fullmatch(r"\d+:\d+", a.layers):
         p.error("--layers must be start:end")
-    first, last = map(int, a.layers.split(":"))
-    if (
-        not 0 <= first < last <= (48 if a.component == "text" else 1)
-        or not 1 <= a.chunk_experts <= 32
-        or not 1 <= a.workers <= 4
-    ):
-        p.error("Invalid layer range, chunk size or worker count")
+    if not 1 <= a.chunk_experts <= 32 or not 1 <= a.workers <= 4:
+        p.error("Invalid chunk size or worker count")
     if a.max_chunks is not None and a.max_chunks <= 0:
         p.error("--max-chunks must be positive")
     a.output.mkdir(parents=True, exist_ok=True)
@@ -148,6 +168,10 @@ def main():
         revision=a.revision,
         cache=a.output / "source-headers",
     )
+    limit = layer_limit(source, a.component)
+    first, last = map(int, a.layers.split(":")) if a.layers else (0, limit)
+    if not 0 <= first < last <= limit:
+        p.error(f"Layer range must lie in 0:{limit} for this checkpoint")
     # Version pins basis construction, input rotation, row-scale fitting and
     # physical group-major layout. Changing any part invalidates resume.
     contract = json.dumps(
@@ -208,13 +232,21 @@ def main():
             pending.append(task)
     if a.max_chunks:
         pending = pending[: a.max_chunks]
-    from orinfer_build.compiler.cuda.common import configure
-    from orinfer_build.quantization.e8p_gpu import Encoder
 
-    configure()
-    enc = Encoder()
+    # The E8P encoder is CUDA-only. Construct it lazily so CPU-resident stages
+    # (original BF16 tensors and row-scaled INT8) still run without a GPU.
+    def encoder():
+        from orinfer_build.compiler.cuda.common import configure
+        from orinfer_build.quantization.e8p_gpu import Encoder
+
+        configure()
+        return Encoder()
+
     if a.stage == "aux":
         from orinfer_build.quantization.flash_next_aux import convert
+
+        # Only the PLE/embedding rows need the fused CUDA encoder.
+        enc = encoder() if a.aux_kind in (None, "e8p-embedding") else None
 
         convert(
             source,
@@ -227,6 +259,7 @@ def main():
             component=a.component,
         )
         return
+    enc = encoder()
     sign_cache = {}
 
     def fetch(task):
@@ -293,9 +326,7 @@ def main():
             state["shards"][task["filename"]] = record
             state["elapsed_seconds_this_run"] = time.perf_counter() - started
             state["routed_experts_complete"] = (
-                first == 0
-                and last == (48 if a.component == "text" else 1)
-                and len(state["shards"]) == len(tasks)
+                first == 0 and last == limit and len(state["shards"]) == len(tasks)
             )
             atomic_json(state_path, state)
             print(

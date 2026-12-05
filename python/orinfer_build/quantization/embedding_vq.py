@@ -29,6 +29,23 @@ def pack(codes, scales):
     return out
 
 
+def _rotation_mode(width):
+    """Select the signed rotation the converter stored for this row width.
+
+    160-wide Flash Next PLE rows use the full Paley20 x Walsh transform;
+    128-wide Qwen4-35B-A3B rows use the signed block-128 Hadamard (the
+    converter picks ``full`` when ``width % 20 == 0``, else ``block128``).
+    """
+    if width % 20 == 0:
+        size = width // 20
+        if size > 0 and not size & (size - 1):
+            return "full"
+        raise ValueError("Embedding width must be 20 times a power of two")
+    if width % 128:
+        raise ValueError("Block-rotated embedding width must be a multiple of 128")
+    return "block128"
+
+
 def decode(packets, table, signs):
     if packets.dtype != np.uint8 or packets.ndim != 2 or packets.shape[1] != 2 + len(signs) // 4:
         raise ValueError("Invalid embedding packets")
@@ -40,7 +57,7 @@ def decode(packets, table, signs):
         e8p_decode(codes, table).reshape(len(packets), len(signs)).astype(np.float32)
         * scale[:, None]
     )
-    return transform(rotated, signs, mode="full", inverse=True)
+    return transform(rotated, signs, mode=_rotation_mode(len(signs)), inverse=True)
 
 
 class EmbeddingDecoder:
@@ -60,11 +77,10 @@ class EmbeddingDecoder:
 
     def decode(self, packets, table, signs):
         s = np.asarray(signs)
-        if s.ndim != 1 or not len(s) or len(s) % 20:
+        if s.ndim != 1 or not len(s):
             raise ValueError("Invalid embedding transform dimension")
-        width = len(s) // 20
-        if width & (width - 1):
-            raise ValueError("Invalid embedding transform dimension")
+        mode = _rotation_mode(len(s))
+        width = len(s) // 20 if mode == "full" else 128
         sign_key = (s.dtype.str, s.tobytes())
         if sign_key not in self._signs:
             if not np.isin(s, [-1, 1]).all():
@@ -89,6 +105,8 @@ class EmbeddingDecoder:
         rotated = (
             self._book[codes].reshape(len(packets), len(s)).astype(np.float32) * scale[:, None]
         )
+        if mode == "block128":
+            return transform(rotated, s, mode="block128", inverse=True)
         value = np.einsum(
             "ji,...jp->...ip", self._hadamard, rotated.reshape(len(packets), 20, width)
         )

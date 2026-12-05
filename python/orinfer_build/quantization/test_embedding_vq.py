@@ -22,6 +22,21 @@ class EmbeddingVQTests(unittest.TestCase):
             transform(restored, signs, mode="full"), rotated, atol=1e-7, rtol=1e-5
         )
 
+    def test_qwen4_128_wide_row_packets_and_inverse(self):
+        rng = np.random.default_rng(20261002)
+        codes = rng.integers(0, 65536, (5, 16), dtype=np.uint16)
+        scales = np.linspace(0.001, 0.007, 5).astype(np.float16)
+        signs = rng.choice(np.array([-1, 1], np.int8), 128)
+        packets = pack(codes, scales)
+        self.assertEqual(packets.shape, (5, 34))
+        restored = decode(packets, basis(), signs)
+        rotated = e8p_decode(codes, basis()).reshape(5, 128) * scales.astype(np.float32)[:, None]
+        np.testing.assert_allclose(
+            transform(restored, signs, mode="block128"), rotated, atol=1e-7, rtol=1e-5
+        )
+        decoder = EmbeddingDecoder()
+        np.testing.assert_array_equal(decoder.decode(packets, basis(), signs), restored)
+
     def test_reject_nonfinite_scale(self):
         with self.assertRaises(ValueError):
             pack(np.zeros((1, 20), np.uint16), np.array([np.nan], np.float16))

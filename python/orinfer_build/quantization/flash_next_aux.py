@@ -198,6 +198,8 @@ def convert(
                 q, scale = int8_rows(floating)
                 data = {"weight": q, "scale": scale}
             else:
+                if encoder is None:
+                    raise ValueError("The PLE/embedding stage requires the CUDA E8P encoder")
                 signs = signs_by_width[task["source_shape"][1]]
                 # Paley20 x Walsh needs K = 20 * 2^k. Qwen4-35B-A3B PLE rows are
                 # 128 wide, which is not a multiple of 20, so they use block-128.
