@@ -456,6 +456,8 @@ def publish_expert_input_prefill(package, manifest, compiler):
     originals = {k["name"]: k for k in package["kernels"]}
     top = package["config_signature"]["text"]["num_experts_per_tok"]
     added, launches, retired = {}, {}, set()
+    text = package["config_signature"]["text"]
+    inter = int(text["moe_intermediate_size"])
     for plan in manifest["prefill_plans"]:
         rows = plan["chunk_tokens"]
         ops = manifest["programs"][plan["prefill_program"]]
@@ -473,7 +475,7 @@ def publish_expert_input_prefill(package, manifest, compiler):
                 set(rotation) != {"Q", "S", "Signs", "X"}
                 or set(planes) != {"A", "High", "Low", "Sum"}
                 or rotation["Q"] != planes["A"]
-                or compiler.buffers[rotation["Signs"]["name"]]["shape"] != [640]
+                or compiler.buffers[rotation["Signs"]["name"]]["shape"] != [inter]
             ):
                 raise ValueError("Incompatible expert down rotation and bit-plane layouts")
             for prev_start in (64, 2048):
@@ -490,14 +492,14 @@ def publish_expert_input_prefill(package, manifest, compiler):
                 bindings,
                 rows,
                 multiplier=top,
-                build=lambda: rotate_expert_a8.__wrapped__(
+                build=lambda inter=inter: rotate_expert_a8.__wrapped__(
                     rows * top,
-                    640,
+                    inter,
                     swiglu=True,
                     dynamic_rows=True,
                     group_major=True,
                 ),
-                key=f"flash-expert-down-planes-{rows}-{top}",
+                key=f"flash-expert-down-planes-{inter}-{rows}-{top}",
             )
             skip = split["name"] + choice + "/skip"
             added[skip] = dict(split, name=skip)
@@ -524,13 +526,19 @@ def publish_q4_prefill(data, package, manifest, compiler):
 
     if package["architecture"] != "flash_next":
         raise ValueError("Dense Q4 prefill expansion requires Flash Next")
+    text = package["config_signature"]["text"]
+    hidden = int(text["hidden_size"])
+    qsa_2w = 2 * int(text["num_attention_heads"]) * int(text["head_dim"])
+    gdn_v = int(text["linear_num_value_heads"]) * int(text["linear_value_head_dim"])
+    conv_ch = 2 * int(text["linear_num_key_heads"]) * int(text["linear_key_head_dim"]) + gdn_v
+    attn_max = max(qsa_2w, conv_ch)
     originals = {k["name"]: k for k in package["kernels"]}
     replacements, launches, retired = {}, {}, set()
     workspaces = {}
     for role, shape in (
-        ("Attention", [12288, 2560]),
-        ("GdnGate", [6144, 2560]),
-        ("OutProj", [2560, 6144]),
+        ("Attention", [attn_max, hidden]),
+        ("GdnGate", [gdn_v, hidden]),
+        ("OutProj", [hidden, gdn_v]),
     ):
         name = f"FlashPrefillExpanded{role}"
         desc = dict(
@@ -576,10 +584,10 @@ def publish_q4_prefill(data, package, manifest, compiler):
             if weights["dtype"] != "u16":
                 raise ValueError("Unexpected dense Q4 prefill dtype")
             in_width = packed_width * 4
-            if in_width == 2560 and outputs in (6144, 10240, 12288):
-                expanded = workspaces["GdnGate" if outputs == 6144 else "Attention"]
+            if in_width == hidden and outputs in (gdn_v, conv_ch, qsa_2w):
+                expanded = workspaces["GdnGate" if outputs == gdn_v else "Attention"]
                 intervals = ((1025, rows, 128, 128, 2, 4, 128),)
-            elif in_width == 6144 and outputs == 2560:
+            elif in_width == gdn_v and outputs == hidden:
                 expanded = workspaces["OutProj"]
                 intervals = ((1025, rows, 128, 128, 2, 4, 128),)
             else:

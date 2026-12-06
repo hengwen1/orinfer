@@ -156,8 +156,12 @@ def publish(data, package, manifest, compiler):
                 key=key,
             )
         slots += 1
-    if slots != 36:
-        raise ValueError(f"Expected 36 Flash prefill GDN recurrence bindings, found {slots}")
+    text = package["config_signature"]["text"]
+    expected_gdn = sum(t == "linear_attention" for t in text["layer_types"])
+    if slots != expected_gdn:
+        raise ValueError(
+            f"Expected {expected_gdn} Flash prefill GDN recurrence bindings, found {slots}"
+        )
 
     # Also accelerate causal_rows/target/layer*/private/k1 (mixed prefill, capacity=segment_tokens)
     # with multi-kernel /choice/ variants:
@@ -234,10 +238,12 @@ def publish(data, package, manifest, compiler):
         packet_table["kernels"][vname] = alias
         packet_table["scalar_arguments"][vname] = scalar_map
 
+    text = package["config_signature"]["text"]
+    layers = text["num_hidden_layers"]
     mixed_slots = 0
     packet_extra = {}
     retired_aliases = set()
-    for layer in range(48):
+    for layer in range(layers):
         if layer % 4 == 3:
             continue
         kname = f"causal_rows/target/layer{layer}/private/k1"
@@ -307,8 +313,10 @@ def publish(data, package, manifest, compiler):
             f"gdn-mixed-fast-rec-swiz-v2-indirect-c{chunk}-bv64-{mixed_cap}-{hk}-{hv}-{len(packet_indices)}",
         )
         mixed_slots += 1
-    if mixed_slots != 36:
-        raise ValueError(f"Expected 36 mixed GDN recurrence bindings, found {mixed_slots}")
+    if mixed_slots != expected_gdn:
+        raise ValueError(
+            f"Expected {expected_gdn} mixed GDN recurrence bindings, found {mixed_slots}"
+        )
 
     for dead in (retired - extra.keys()) | (retired_aliases - packet_extra.keys()):
         kernels.pop(dead, None)

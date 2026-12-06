@@ -51,8 +51,9 @@ def attention(query, key, value, gate, selected, *, rounded_gate=False):
     out = []
     for q, g, ids in zip(query, gate, selected, strict=True):
         ids = ids[ids >= 0].long()
-        k = key[ids].repeat_interleave(12, 1).float()
-        v = value[ids].repeat_interleave(12, 1).float()
+        group = q.shape[0] // key.shape[1]
+        k = key[ids].repeat_interleave(group, 1).float()
+        v = value[ids].repeat_interleave(group, 1).float()
         scores = torch.einsum("hd,shd->hs", q.float(), k) * 0.0625
         y = torch.einsum("hs,shd->hd", scores.softmax(-1), v)
         if rounded_gate:

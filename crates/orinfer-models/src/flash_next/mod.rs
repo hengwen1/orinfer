@@ -327,7 +327,12 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
         exhaustive,
         &geometry,
     )?;
-    routing::build(&mut request.metadata, &request.kernel_contracts, exhaustive)?;
+    routing::build(
+        &mut request.metadata,
+        &request.kernel_contracts,
+        exhaustive,
+        &geometry,
+    )?;
     decode_fusions::build(
         &mut request.metadata,
         &request.kernel_contracts,

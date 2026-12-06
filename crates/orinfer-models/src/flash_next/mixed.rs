@@ -422,7 +422,9 @@ fn plan_kind(
                         Operation::Copy {
                             source: format!("M{}_HistoryOut", if verified(s) { 8 } else { 4096 }),
                             destination: format!("State_{layer}_conv"),
-                            bytes: g.taps * g.conv_channels() * crate::artifact::Dtype::F16.bytes(),
+                            bytes: (g.taps - 1)
+                                * g.conv_channels()
+                                * crate::artifact::Dtype::F16.bytes(),
                         },
                         Some(s.slot),
                         &empty,

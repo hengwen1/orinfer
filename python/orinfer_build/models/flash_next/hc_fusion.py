@@ -43,6 +43,11 @@ def decode_pairs(manifest, package, compiler):
 def publish(package, manifest, compiler, output):
     from kernels.cuda.model import hyperconnection
 
+    text = package["config_signature"]["text"]
+    hidden = text["hidden_size"]
+    streams = text["hc_count"]
+    fused_key = f"hc-combine-norm-m1-h{hidden}-s{streams}"
+
     output.mkdir(parents=True, exist_ok=True)
     pairs = decode_pairs(manifest, package, compiler)
     if not pairs:
@@ -67,10 +72,12 @@ def publish(package, manifest, compiler, output):
             combine_name,
             bindings,
             1,
-            build=lambda: hyperconnection.hc_combine_norm.__wrapped__(
-                1, H, streams=STREAMS, dtype="float16"
+            build=lambda hidden=hidden, streams=streams: (
+                hyperconnection.hc_combine_norm.__wrapped__(
+                    1, hidden, streams=streams, dtype="float16"
+                )
             ),
-            key=FUSED_KEY,
+            key=fused_key,
             symbolic=False,
         )
         replacements[combine_name] = item

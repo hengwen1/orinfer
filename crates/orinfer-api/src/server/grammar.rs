@@ -90,8 +90,22 @@ impl Factory {
         self.parser
             .get_or_init(|| {
                 let bytes = self.token_table()?;
-                let info = TokRxInfo::new(bytes.len() as u32, self.eos[0]);
-                let env: TokEnv = Arc::new(ApproximateTokEnv::new(TokTrie::from(&info, &bytes)));
+                // Some checkpoints (e.g. Qwen4) mark structural markup tokens such as
+                // `<tool_call>`, `</tool_call>`, `<think>`, and `</think>` as `special: true`
+                // in tokenizer.json. Expose those four structural tags as regular byte tokens
+                // inside the grammar trie so Lark literals match the model's native token IDs.
+                let trie_bytes: Vec<Vec<u8>> = bytes
+                    .iter()
+                    .map(|b| match b.strip_prefix(&[TokTrie::SPECIAL_TOKEN_MARKER]) {
+                        Some(
+                            tag @ (b"<tool_call>" | b"</tool_call>" | b"<think>" | b"</think>"),
+                        ) => tag.to_vec(),
+                        _ => b.clone(),
+                    })
+                    .collect();
+                let info = TokRxInfo::new(trie_bytes.len() as u32, self.eos[0]);
+                let env: TokEnv =
+                    Arc::new(ApproximateTokEnv::new(TokTrie::from(&info, &trie_bytes)));
                 let mut factory = ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
                 factory.quiet();
                 factory.limits_mut().verbose_errors = false;
@@ -786,6 +800,67 @@ mod tests {
         }
         assert_ne!(c1.mask().unwrap()[261 / 32] & (1 << (261 % 32)), 0);
         assert_ne!(c2.mask().unwrap()[261 / 32] & (1 << (261 % 32)), 0);
+    }
+    #[test]
+    fn special_structural_tool_and_think_tokens_match_grammar() {
+        let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        let eos = tokens.len() as u32;
+        tokens.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|im_end|>"].concat());
+        let tool_open = tokens.len() as u32;
+        tokens.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<tool_call>"].concat());
+        let tool_close = tokens.len() as u32;
+        tokens.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"</tool_call>"].concat());
+        let think_close = tokens.len() as u32;
+        tokens.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"</think>"].concat());
+        let factory = Factory {
+            raw: Vec::new(),
+            eos: vec![eos],
+            bytes: OnceLock::from(Ok(Arc::new(tokens))),
+            parser: OnceLock::new(),
+            grammars: Mutex::new(GrammarCache::default()),
+            schemas: Mutex::new(SchemaCache::default()),
+        };
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "record_color",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"color": {"type": "string", "enum": ["red", "blue"]}},
+                    "required": ["color"],
+                    "additionalProperties": false
+                }
+            }
+        })];
+        let (grammar, _) = recipe_for(
+            super::super::output::ToolFormat::Qwen,
+            None,
+            &tools,
+            &json!("required"),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut c = factory.compile(grammar.unwrap(), "test").unwrap();
+        let mut seq: Vec<u32> = b"ok".iter().map(|&b| u32::from(b)).collect();
+        seq.push(think_close);
+        seq.push(tool_open);
+        seq.extend(
+            br#"{"name":"record_color","arguments":{"color":"blue"}}"#
+                .iter()
+                .map(|&b| u32::from(b)),
+        );
+        seq.push(tool_close);
+        for id in seq {
+            let mask = c.mask().unwrap();
+            assert_ne!(
+                mask[id as usize / 32] & (1 << (id % 32)),
+                0,
+                "token {id} should be allowed by grammar"
+            );
+            c.consume(id).unwrap();
+        }
+        assert_ne!(c.mask().unwrap()[eos as usize / 32] & (1 << (eos % 32)), 0);
     }
 }
 mod dsml;

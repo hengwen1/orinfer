@@ -12,7 +12,8 @@ def publish(package, manifest, compiler):
 
     text = package["config_signature"]["text"]
     experts, top = text["num_experts"], text["num_experts_per_tok"]
-    geometry = {(1280, 2560), (2560, 640)}
+    hidden, inter = text["hidden_size"], text["moe_intermediate_size"]
+    geometry = {(2 * inter, hidden), (hidden, inter)}
     kernels = {k["name"]: k for k in package["kernels"]}
     launches = {d["name"]: d for d in package["dynamic_batch_kernels"]}
     contracts = set(package["plan_kernel_contracts"])
@@ -62,8 +63,6 @@ def publish(package, manifest, compiler):
 
         for extent, (rows, dynamic) in {**flash_existing, **flash_new_gaps}.items():
             vname = f"{base_name}/rows/{extent}"
-            if extent in flash_existing and vname not in kernels:
-                raise ValueError(f"Missing expected Flash decode expert variant: {vname}")
             tiles = tile_capacity(rows, experts, top, 8)
             new, rebuilt_launch = compiler.emit(
                 kernels.get(vname, old),
@@ -228,14 +227,14 @@ def publish(package, manifest, compiler):
                     build=partial(
                         rotate_expert_a8.__wrapped__,
                         draft_cap,
-                        2560,
+                        hidden,
                         swiglu=False,
                         dynamic_rows=True,
                         routing="scatter",
                         top_k=top,
                         experts=experts,
                     ),
-                    key=f"draft-rotate-scatter-2560-{draft_cap}-{top}-{experts}",
+                    key=f"draft-rotate-scatter-{hidden}-{draft_cap}-{top}-{experts}",
                     symbolic=True,
                 )
                 added[sname] = item
@@ -272,11 +271,11 @@ def publish(package, manifest, compiler):
                     build=partial(
                         rotate_expert_a8.__wrapped__,
                         draft_cap * top,
-                        640,
+                        inter,
                         swiglu=True,
                         dynamic_rows=True,
                     ),
-                    key=f"draft-rotate-split-640-{draft_cap}-{top}",
+                    key=f"draft-rotate-split-{inter}-{draft_cap}-{top}",
                     symbolic=True,
                     multiplier=top,
                 )

@@ -9,14 +9,14 @@ IO_COLUMNS = 10
 
 
 @orin_jit
-def inputs(private_stride, context, features, vision):
+def inputs(private_stride, context, features, vision, hidden=2560):
     base = 128 * private_stride
 
     @T.prim_func
     def kernel(
         Pointers: T.Tensor((base + 128 * IO_COLUMNS,), T.uint64),
-        Embedding: T.Tensor((128, 2560), T.float16),
-        Ple: T.Tensor((128, 2560), T.float16),
+        Embedding: T.Tensor((128, hidden), T.float16),
+        Ple: T.Tensor((128, hidden), T.float16),
         m: T.int32,
     ):
         with T.Kernel(m, threads=128) as row:
@@ -25,12 +25,12 @@ def inputs(private_stride, context, features, vision):
             embedding = T.bind(
                 T.call_extern("handle", "orin_row_pointer", Pointers[offset]), var=T.ptr("float16")
             )
-            embedding_buffer = T.decl_buffer((2560,), "float16", data=embedding)
+            embedding_buffer = T.decl_buffer((hidden,), "float16", data=embedding)
             ple = T.bind(
                 T.call_extern("handle", "orin_row_pointer", Pointers[offset + 1]),
                 var=T.ptr("float16"),
             )
-            ple_buffer = T.decl_buffer((2560,), "float16", data=ple)
+            ple_buffer = T.decl_buffer((hidden,), "float16", data=ple)
             if vision:
                 step = T.bind(
                     T.call_extern("handle", "orin_row_pointer", Pointers[offset + 2]),
@@ -46,19 +46,19 @@ def inputs(private_stride, context, features, vision):
                     T.call_extern("handle", "orin_row_pointer", Pointers[offset + 6]),
                     var=T.ptr("float16"),
                 )
-                visual_buffer = T.decl_buffer((features * 2560,), "float16", data=visual)
+                visual_buffer = T.decl_buffer((features * hidden,), "float16", data=visual)
                 token = step_buffer[0]
                 feature = T.alloc_local((1,), T.int32)
                 feature[0] = -1
                 if token >= 0 and token < context:
                     feature[0] = index_buffer[token]
-                for col in T.Parallel(2560):
+                for col in T.Parallel(hidden):
                     Embedding[row, col] = embedding_buffer[col]
                     if feature[0] >= 0 and feature[0] < features:
-                        Embedding[row, col] = visual_buffer[feature[0] * 2560 + col]
+                        Embedding[row, col] = visual_buffer[feature[0] * hidden + col]
                     Ple[row, col] = ple_buffer[col]
             else:
-                for col in T.Parallel(2560):
+                for col in T.Parallel(hidden):
                     Embedding[row, col] = embedding_buffer[col]
                     Ple[row, col] = ple_buffer[col]
 
@@ -66,13 +66,13 @@ def inputs(private_stride, context, features, vision):
 
 
 @orin_jit
-def end(private_stride, ring, capture):
+def end(private_stride, ring, capture, hc_width=10240):
     base = 128 * private_stride
 
     @T.prim_func
     def kernel(
         Pointers: T.Tensor((base + 128 * IO_COLUMNS,), T.uint64),
-        Hidden: T.Tensor((128, 10240), T.float16),
+        Hidden: T.Tensor((128, hc_width), T.float16),
         m: T.int32,
     ):
         with T.Kernel(m, threads=128) as row:
@@ -92,9 +92,9 @@ def end(private_stride, ring, capture):
                     T.call_extern("handle", "orin_row_pointer", Pointers[offset + 8]),
                     var=T.ptr("float16"),
                 )
-                target_buffer = T.decl_buffer((ring * 10240,), "float16", data=target)
-                for col in T.Parallel(10240):
-                    target_buffer[(position[0] % ring) * 10240 + col] = Hidden[row, col]
+                target_buffer = T.decl_buffer((ring * hc_width,), "float16", data=target)
+                for col in T.Parallel(hc_width):
+                    target_buffer[(position[0] % ring) * hc_width + col] = Hidden[row, col]
             if T.get_thread_binding() == 0:
                 step_buffer[0] = position[0] + 1
 

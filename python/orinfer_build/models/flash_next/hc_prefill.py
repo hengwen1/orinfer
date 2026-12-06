@@ -4,10 +4,9 @@ import math
 from functools import partial
 
 
-def _publish_packet_up_mix(kernels, launches, compiler, scopes):
+def _publish_packet_up_mix(kernels, launches, compiler, scopes, *, hidden=2560, rank=320):
     from kernels.cuda.model.hc_prefill import hc_up_mix_packet_padded
 
-    hidden, rank = 2560, 320
     first = 17
     additions, obsolete = {}, set()
     for name, old in kernels.items():
@@ -83,7 +82,7 @@ def _publish_packet_up_mix(kernels, launches, compiler, scopes):
                     stages=2,
                     threads=th,
                 ),
-                key=f"flash-hc-packet-up-sw8-padded-bm{bm}-t{th}-{capacity}",
+                key=f"flash-hc-packet-up-sw8-padded-h{hidden}-r{rank}-bm{bm}-t{th}-{capacity}",
             )
     for name in obsolete - additions.keys():
         del kernels[name]
@@ -103,7 +102,8 @@ def publish(package, manifest, compiler, *, scopes, data=None):
         hc_up_mix_prefill,
     )
 
-    capacity, hidden, rank, tile = 4096, 2560, 320, 128
+    text = package["config_signature"]["text"]
+    capacity, hidden, rank, tile = 4096, text["hidden_size"], text["hc_lowrank"], 128
     plan = next(p for p in manifest["prefill_plans"] if p["chunk_tokens"] == capacity)
     ops_list = [
         op["name"] for op in manifest["programs"][plan["prefill_program"]] if op["kind"] == "kernel"
@@ -478,7 +478,9 @@ def publish(package, manifest, compiler, *, scopes, data=None):
         launches.pop(dead, None)
     kernels.update(replacements)
     kernels.update(small)
-    packet, obsolete = _publish_packet_up_mix(kernels, launches, compiler, scopes)
+    packet, obsolete = _publish_packet_up_mix(
+        kernels, launches, compiler, scopes, hidden=hidden, rank=rank
+    )
     obsolete = obsolete | retired_hc
     package["kernels"] = list(kernels.values())
     package["dynamic_batch_kernels"] = list(launches.values())

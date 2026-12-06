@@ -1103,7 +1103,8 @@ def e8p_down_kcached(
     """
     if (
         any(type(x) is not int or x <= 0 for x in (rows, E, tiles, N, K, n_mult))
-        or K != 640
+        or K % 64 != 0
+        or K < 256
         or N % (128 * n_mult)
         or type(row_major) is not bool
         or type(merge_routed_tiles) is not bool

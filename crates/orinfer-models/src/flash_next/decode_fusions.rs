@@ -212,71 +212,64 @@ fn validate_storage(
         _ => {}
     }
     // Row extent of one decode step is the feature width the kernels tile over.
-    let (h, streams) = (g.hidden, g.hc_streams);
+    let (h, streams, top_k, experts, inter) =
+        (g.hidden, g.hc_streams, g.top_k, g.experts, g.intermediate);
     let hw = g.hc_width();
     let specs: &[(Dtype, usize, bool)] = match k.symbol.as_str() {
         // Extents are bytes: Block = hidden, streams = hc_count, and the
-        // residual/norm operands span the convolution width.
+        // residual/norm operands span the HC stream width.
         "hc_combine_norm_kernel" => &[
             (F16, 2 * h, false),
             (F16, 2 * streams, false),
-            (F16, 2 * g.conv_channels(), false),
-            (F16, 2 * g.conv_channels(), false),
-            (F16, 2 * g.conv_channels(), false),
-            (F32, 4 * g.conv_channels(), true),
+            (F16, 2 * hw, false),
+            (F16, 2 * hw, false),
+            (F16, 2 * hw, false),
+            (F32, 4 * hw, true),
         ],
         "gdn_conv_inplace_kernel" => &[
             (F16, 2 * (g.taps - 1) * g.conv_channels(), false),
             (F16, 2 * g.gdn_qk_width(), false),
             (F16, 2 * g.gdn_qk_width(), false),
             (F16, 2 * g.gdn_v_width(), false),
-            (F32, 4 * 4 * hw, true),
-            (F16, 2 * hw, false),
+            (F32, 4 * g.taps * g.conv_channels(), true),
+            (F16, 2 * g.conv_channels(), false),
             (I32, 4, false),
             (I32, 4, false),
             (I32, 4, false),
+        ],
+        "rotate_dispatch_a8_kernel" => &[
+            (F16, 2 * top_k, false),
+            (U32, top_k * h / 2, false),
+            (I32, 4 * top_k, false),
+            (U32, top_k * h / 2, false),
+            (I8, h, false),
+            (I32, 4 * top_k, false),
+            (I32, 4 * experts, false),
+            (F16, 2, false),
+            (I8, h, true),
+            (I32, 4 * top_k, false),
+            (I32, 4 * top_k, false),
+            (F16, 2 * h, false),
+        ],
+        "rotate_split_a8_kernel" => &[
+            (U32, top_k * inter / 2, false),
+            (U32, top_k * inter / 2, false),
+            (I8, top_k * inter, false),
+            (F16, 2 * top_k, false),
+            (I8, inter, true),
+            (I32, 4 * top_k, false),
+            (F16, 4 * top_k * inter, false),
         ],
         _ => &[],
     };
     let (grid, block, specs): (_, _, &[(Dtype, usize, bool)]) = match k.symbol.as_str() {
         "hc_combine_norm_kernel" => ([1, streams as u32, 1], [256, 1, 1], specs),
         "gdn_conv_inplace_kernel" => ([1, (g.conv_channels() / 128) as u32, 1], [16, 1, 1], specs),
-        "rotate_dispatch_a8_kernel" => (
-            [1, 1, 1],
-            k.block,
-            // Ten dispatch slots over the expert intermediate width. The
-            // producer contract fixes the extent, so it stays literal here.
-            &[
-                (F16, 20, false),
-                (U32, 12800, false),
-                (I32, 40, false),
-                (U32, 12800, false),
-                (I8, 2560, false),
-                (I32, 40, false),
-                (I32, 2048, false),
-                (F16, 2, false),
-                (I8, 2560, true),
-                (I32, 40, false),
-                (I32, 40, false),
-                (F16, 5120, false),
-            ],
-        ),
-        "rotate_split_a8_kernel" => (
-            [10, 1, 1],
-            k.block,
-            // Ten split slots over the shared-expert intermediate width.
-            &[
-                (U32, 3200, false),
-                (U32, 3200, false),
-                (I8, 6400, false),
-                (F16, 20, false),
-                (I8, 640, true),
-                (I32, 40, false),
-                (F16, 25600, false),
-            ],
-        ),
+        "rotate_dispatch_a8_kernel" => ([1, 1, 1], k.block, specs),
+        "rotate_split_a8_kernel" => ([top_k as u32, 1, 1], k.block, specs),
         "hc_up13_finish_kernel" => {
             let rank = adjacent[1].grid[0] as usize;
+            let blocks = hw / 128;
             let low = buffer(k, 0)?;
             // Rank 256 and 320 are both representable; the producer grid
             // selects the group and the buffer extents must match it.
@@ -288,15 +281,17 @@ fn validate_storage(
                     continue;
                 }
                 for (i, dtype, bytes, immutable) in [
-                    (1, U32, 80 * (rank / 64) * 128 * 10 * 4, true),
-                    (2, U32, 80 * (rank / 64) * 128 * 16 * 4, true),
-                    (3, F16, 2 * g.hc_width(), false),
-                    (4, F16, 2 * g.hidden, false),
+                    (1, U32, blocks * (rank / 64) * 128 * 10 * 4, true),
+                    (2, U32, blocks * (rank / 64) * 128 * 16 * 4, true),
+                    (3, F16, 2 * hw, false),
+                    (4, F16, 2 * h, false),
                 ] {
                     check(buffer(k, i)?, dtype, bytes, immutable)?;
                 }
                 check(buffer(adjacent[1], 0)?, F16, rank * 2, false)?;
-                if k.grid != [1, 80, 1] || k.block != [128, 1, 1] || !matches!(k.args.len(), 5 | 6)
+                if k.grid != [1, blocks as u32, 1]
+                    || k.block != [128, 1, 1]
+                    || !matches!(k.args.len(), 5 | 6)
                 {
                     return Err("Unexpected HC finish ABI/geometry".into());
                 }

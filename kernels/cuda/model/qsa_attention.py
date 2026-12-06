@@ -75,8 +75,12 @@ def sparse_attention(
     partitions_per_cta: int = 1,
     min_position: int = 0,
     min_extent: int = 0,
+    heads: int = 24,
 ):
     geometry(m, capacity)
+    if heads <= 0 or heads % 2 or heads // 2 > 16:
+        raise ValueError("Invalid QSA head count")
+    q_group = heads // 2
 
     m = row_count(m, dynamic_rows)
     if splits not in (1, 2, 4, 8):
@@ -254,11 +258,13 @@ def sparse_attention(
                 )
             for i, d in T.Parallel(16, 256):
                 if explicit_barriers:
-                    q[i, d] = T.if_then_else(i < 12, Query[row, kh * 12 + i, d], T.float16(0))
+                    q[i, d] = T.if_then_else(
+                        i < q_group, Query[row, kh * q_group + i, d], T.float16(0)
+                    )
                 else:
                     q[i, d] = 0
-                    if i < 12:
-                        q[i, d] = Query[row, kh * 12 + i, d]
+                    if i < q_group:
+                        q[i, d] = Query[row, kh * q_group + i, d]
             length = T.min((Position[0] + row + 1) // 4, 512) * 4 + (Position[0] + row + 1) % 4
             count = (
                 T.ceildiv(length, splits)
@@ -469,13 +475,13 @@ def sparse_attention(
                                     p[i, j] = scores[i, j]
                         else:
                             for i, j in T.Parallel(16, block):
-                                if i < 12 and start + tile * block + j < end:
+                                if i < q_group and start + tile * block + j < end:
                                     scores[i, j] *= 0.0625
                                 else:
                                     scores[i, j] = -3.402823466e38
                             T.reduce_max(scores, maximum, dim=1, clear=False)
                             for i, j in T.Parallel(16, block):
-                                if i < 12 and start + tile * block + j < end:
+                                if i < q_group and start + tile * block + j < end:
                                     scores[i, j] = T.exp(scores[i, j] - maximum[i])
                                 else:
                                     scores[i, j] = 0
@@ -513,18 +519,18 @@ def sparse_attention(
                             else:
                                 T.gemm(p, v, acc)
                     for i, d in T.Parallel(16, 256):
-                        if i < 12:
-                            Out[row, kh * 12 + i, split, d] = acc[i, d]
+                        if i < q_group:
+                            Out[row, kh * q_group + i, split, d] = acc[i, d]
                     for i in T.Parallel(16):
-                        if i < 12:
-                            Max[row, kh * 12 + i, split] = maximum[i]
-                            Den[row, kh * 12 + i, split] = denom[i]
+                        if i < q_group:
+                            Max[row, kh * q_group + i, split] = maximum[i]
+                            Den[row, kh * q_group + i, split] = denom[i]
 
     if expanded_capacity:
 
         @T.prim_func
         def main(
-            Query: T.Tensor((m, 24, 256), T.float16),
+            Query: T.Tensor((m, heads, 256), T.float16),
             K: T.Tensor((capacity, 2, kv_width), kv_dtype),
             V: T.Tensor((capacity, 2, kv_width), kv_dtype),
             KS: T.Tensor((capacity, 2, 4), T.float16),
@@ -533,25 +539,25 @@ def sparse_attention(
             ExpandedV: T.Tensor((expanded_capacity, 2, 256), T.float16),
             Selected: T.Tensor((m, 2051), T.int32),
             Position: T.Tensor((1,), T.int32),
-            Max: T.Tensor((m, 24, splits), T.float32),
-            Den: T.Tensor((m, 24, splits), T.float32),
-            Out: T.Tensor((m, 24, splits, 256), T.float32),
+            Max: T.Tensor((m, heads, splits), T.float32),
+            Den: T.Tensor((m, heads, splits), T.float32),
+            Out: T.Tensor((m, heads, splits, 256), T.float32),
         ):
             attend(Query, K, V, KS, VS, Selected, Position, Max, Den, Out, ExpandedK, ExpandedV)
     else:
 
         @T.prim_func
         def main(
-            Query: T.Tensor((m, 24, 256), T.float16),
+            Query: T.Tensor((m, heads, 256), T.float16),
             K: T.Tensor((capacity, 2, kv_width), kv_dtype),
             V: T.Tensor((capacity, 2, kv_width), kv_dtype),
             KS: T.Tensor((capacity, 2, 4), T.float16),
             VS: T.Tensor((capacity, 2, 4), T.float16),
             Selected: T.Tensor((m, 2051), T.int32),
             Position: T.Tensor((1,), T.int32),
-            Max: T.Tensor((m, 24, splits), T.float32),
-            Den: T.Tensor((m, 24, splits), T.float32),
-            Out: T.Tensor((m, 24, splits, 256), T.float32),
+            Max: T.Tensor((m, heads, splits), T.float32),
+            Den: T.Tensor((m, heads, splits), T.float32),
+            Out: T.Tensor((m, heads, splits, 256), T.float32),
         ):
             attend(Query, K, V, KS, VS, Selected, Position, Max, Den, Out, K, V)
 

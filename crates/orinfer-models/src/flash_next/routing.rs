@@ -7,7 +7,12 @@ use crate::{
     model::Manifest,
 };
 
-pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel], exhaustive: bool) -> Result<()> {
+pub(super) fn build(
+    manifest: &mut Manifest,
+    kernels: &[Kernel],
+    exhaustive: bool,
+    g: &super::geometry::Qwen4,
+) -> Result<()> {
     let contracts = super::contracts::kernels(kernels);
     let storage = exhaustive.then(|| Storage::new(&manifest.buffers));
     let anchors = kernels
@@ -38,7 +43,8 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel], exhaustive: boo
             }
             distinct((0..8).map(|i| buffer(route, i)))?;
             if let Some(storage) = &storage {
-                for (i, elements) in [512, 10, 512, 10, 1, 11, 512, 11].into_iter().enumerate() {
+                let (e, k) = (g.experts, g.top_k);
+                for (i, elements) in [e, k, e, k, 1, k + 1, e, k + 1].into_iter().enumerate() {
                     storage.check(buffer(route, i)?, Dtype::I32, false, |b| {
                         Ok(b.shape == [elements])
                     })?;
@@ -100,18 +106,20 @@ mod tests {
     }
     #[test]
     fn removes_only_the_two_routing_metadata_consumers() {
+        let g = super::super::geometry::Qwen4::flash_next_fixture();
         let (mut m, k) = fixture();
-        build(&mut m, &k, true).unwrap();
+        build(&mut m, &k, true, &g).unwrap();
         assert_eq!(m.programs["decode"].len(), 1);
     }
     #[test]
     fn rejects_wrong_binding_and_aliased_input() {
+        let g = super::super::geometry::Qwen4::flash_next_fixture();
         let (mut m, mut k) = fixture();
         k[2].args[2] = Argument::Buffer {
             name: "Relative".into(),
         };
         assert!(
-            build(&mut m, &k, true)
+            build(&mut m, &k, true, &g)
                 .unwrap_err()
                 .contains("producer/consumer")
         );
@@ -120,23 +128,28 @@ mod tests {
             name: "Relative".into(),
         };
         assert!(
-            build(&mut m, &k, true)
+            build(&mut m, &k, true, &g)
                 .unwrap_err()
                 .contains("Aliased fusion buffer")
         );
     }
     #[test]
     fn rejects_batched_program_and_missing_contract() {
+        let g = super::super::geometry::Qwen4::flash_next_fixture();
         let (mut m, k) = fixture();
         let ops = m.programs.remove("decode").unwrap();
         m.programs.insert("verify_m4".into(), ops);
         assert!(
-            build(&mut m, &k, true)
+            build(&mut m, &k, true, &g)
                 .unwrap_err()
                 .contains("decode program")
         );
         let (mut m, mut k) = fixture();
         k.pop();
-        assert!(build(&mut m, &k, true).unwrap_err().contains("contract"));
+        assert!(
+            build(&mut m, &k, true, &g)
+                .unwrap_err()
+                .contains("contract")
+        );
     }
 }

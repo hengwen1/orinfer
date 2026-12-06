@@ -185,18 +185,18 @@ pub(super) fn section(
     program: &str,
     name: &str,
     count: usize,
-    history: Option<(usize, usize, usize)>,
+    history: Option<(usize, usize, usize, usize)>,
 ) -> Vec<Operation> {
     let mut slot = 0;
     (0..count)
         .map(|index| {
-            if let Some((at, tokens, layer)) = history
+            if let Some((at, tokens, layer, bytes)) = history
                 && at == index
             {
                 return Operation::Copy {
                     source: format!("M{}_HistoryOut", arena_width(tokens)),
                     destination: format!("State_{layer}_conv"),
-                    bytes: 3 * 10240 * 2,
+                    bytes,
                 };
             }
             let operation = Operation::Kernel {
@@ -266,16 +266,13 @@ pub(super) fn build(
     manifest.prefill_plans.clear();
     for tokens in std::iter::once(1).chain(widths.iter().copied()) {
         let r = recipe(tokens)?;
+        let history_bytes = (g.taps - 1) * g.conv_channels() * crate::artifact::Dtype::F16.bytes();
         let history = format!("M{}_HistoryOut", arena_width(tokens));
         if manifest
             .buffers
             .iter()
             .find(|b| b.name == history)
-            .is_none_or(|b| {
-                b.bytes().ok()
-                    != Some(g.taps * g.conv_channels() * crate::artifact::Dtype::Bf16.bytes())
-                    || b.data.is_some()
-            })
+            .is_none_or(|b| b.bytes().ok() != Some(history_bytes) || b.data.is_some())
         {
             return Err("Missing Flash convolution history output role".into());
         }
@@ -313,6 +310,7 @@ pub(super) fn build(
                 },
                 tokens,
                 layer,
+                history_bytes,
             ));
             ops.extend(section(&program, &format!("layer{layer}"), count, history));
         }

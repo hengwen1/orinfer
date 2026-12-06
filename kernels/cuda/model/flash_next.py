@@ -148,6 +148,49 @@ def scalar_bf16_projection(
 
 
 @orin_jit
+def hc_initialize(M: int, H: int = 2560, streams: int = 4, dynamic_rows: bool = False):
+    """Broadcast token embeddings into every independent residual stream."""
+    if any(type(v) is not int or v <= 0 for v in (M, H, streams)):
+        raise ValueError("Invalid residual dimensions")
+
+    M = count = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def main(
+        Embedding: T.Tensor((M, H), T.float16), Residual: T.Tensor((M, streams, H), T.float16)
+    ):
+        with T.Kernel(M, streams, T.ceildiv(H, 256), threads=128) as (row, branch, block):
+            for j in T.Parallel(256):
+                if block * 256 + j < H:
+                    Residual[row, branch, block * 256 + j] = T.if_then_else(
+                        row < count, Embedding[row, block * 256 + j], 0
+                    )
+
+    return main
+
+
+@orin_jit
+def gather_last_row(M: int, H: int, dynamic_rows: bool = True):
+    """Copy the last active row (m - 1) into row 0 of Destination."""
+    if any(type(v) is not int or v <= 0 for v in (M, H)):
+        raise ValueError("Invalid gather dimensions")
+
+    rows = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def main(Source: T.Tensor((rows, H), T.float16), Destination: T.Tensor((1, H), T.float16)):
+        with T.Kernel(T.ceildiv(H, 256), threads=128) as block:
+            for j in T.Parallel(256):
+                col = block * 256 + j
+                if col < H:
+                    Destination[0, col] = Source[rows - 1, col]
+
+    from kernels.shared.rows import explicit_rows
+
+    return explicit_rows(main) if dynamic_rows else main
+
+
+@orin_jit
 def residual_add(M: int, C: int, dynamic_rows: bool = False):
     """FP16 residual update, with one owner per element; Output may alias X."""
     if any(type(v) is not int or v <= 0 for v in (M, C)):

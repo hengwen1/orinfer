@@ -98,6 +98,61 @@ def _dispatch_choices(data, package, compiler, preceding, projection, kernels, d
                 key=f"flash-expert-token-dispatch-{rows}-{width}-{experts}-{top}-{i}",
             )
         return bindings, launches, {wide} & kernels.keys()
+
+    # Canonical bootstrap pair: expert_dispatch + {projection}/a8_split -> pack_expert_tokens + expand_expert_slots
+    dispatch_op = None
+    for op in preceding:
+        ptrs = compiler.pointers(op)
+        if set(ptrs) == {"A", "Scale", "IDs", "RelativeSlot", "RowOffsets", "D", "DS", "SlotMap"}:
+            dispatch_op = (op, ptrs)
+            break
+    p_op = kernels.get(f"{projection['name']}/a8_split")
+    if dispatch_op is not None and p_op is not None and p_op["symbol"] == "pack_exact_a8_kernel":
+        d_op, d_args = dispatch_op
+        p_args = compiler.pointers(p_op)
+        projection_args = compiler.pointers(projection)
+        if (
+            set(p_args) == {"A", "Low", "High", "Sum"}
+            and all(p_args[r] == projection_args[r] for r in ("Low", "High", "Sum"))
+            and d_args["DS"] == projection_args["AS"]
+            and d_args["RowOffsets"] == projection_args["Offsets"]
+            and dynamic[d_op["name"]]["capacity"] == rows
+        ):
+            text = package["config_signature"]["text"]
+            width, experts, top = (
+                text["hidden_size"],
+                text["num_experts"],
+                text["num_experts_per_tok"],
+            )
+            workspace = _token_workspace(data, package, compiler, rows, width, top)
+            pack_args = {
+                role: d_args[role] for role in ("A", "IDs", "RelativeSlot", "RowOffsets", "SlotMap")
+            } | workspace
+            expand_args = (
+                {role: d_args[role] for role in ("Scale", "DS")}
+                | {role: p_args[role] for role in ("Low", "High", "Sum")}
+                | {
+                    **{f"Src{role}": workspace[role] for role in ("Low", "High", "Sum")},
+                    "Sources": workspace["Sources"],
+                }
+            )
+            bindings, launches = {}, {}
+            for i, arguments, build in (
+                (0, pack_args, partial(pack_expert_tokens, rows, width, experts, top)),
+                (1, expand_args, partial(expand_expert_slots, rows, width, top)),
+            ):
+                name = f"{d_op['name']}/choice/64-{rows}/1/k{i}"
+                bindings[name], launches[name] = compiler.emit(
+                    d_op,
+                    name,
+                    arguments,
+                    rows,
+                    build=build,
+                    key=f"flash-expert-token-dispatch-{rows}-{width}-{experts}-{top}-{i}",
+                )
+            skip = f"{p_op['name']}/choice/64-{rows}/1/skip"
+            bindings[skip] = dict(p_op, name=skip)
+            return bindings, launches, set()
     return {}, {}, set()
 
 
@@ -186,7 +241,17 @@ def publish(data, package, manifest, compiler):
                 ):
                     raise ValueError("Wide expert tile exceeds its routing workspace")
 
-            def emit(old, pointers, build, key, multiplier=1, *, selection=suffix, extra=()):
+            def emit(
+                old,
+                pointers,
+                build,
+                key,
+                multiplier=1,
+                *,
+                selection=suffix,
+                extra=(),
+                symbolic=None,
+            ):
                 name = old["name"] + selection
                 previous = (
                     {
@@ -205,6 +270,7 @@ def publish(data, package, manifest, compiler):
                 obsolete.update((choices & previous) - ({name} | {old["name"] + c for c in extra}))
                 if old["name"] in dynamic and dynamic[old["name"]]["capacity"] != rows:
                     raise ValueError("Unexpected Flash prefill expert capacity")
+                use_sym = (old["name"] in dynamic) if symbolic is None else symbolic
                 added[name], launches[name] = compiler.emit(
                     old,
                     name,
@@ -212,7 +278,7 @@ def publish(data, package, manifest, compiler):
                     rows,
                     build=build,
                     key=key,
-                    symbolic=old["name"] in dynamic,
+                    symbolic=use_sym,
                     multiplier=multiplier,
                 )
 
@@ -223,6 +289,7 @@ def publish(data, package, manifest, compiler):
                 prefix_args,
                 lambda: moe.expert_offsets.__wrapped__(experts, block_m),
                 f"flash-routing-offsets-{experts}-{block_m}",
+                symbolic=False,
             )
             emit(
                 tile_kernel,
@@ -316,41 +383,42 @@ def publish(data, package, manifest, compiler):
                         extra=(mid_wide, fold_wide),
                     )
                 else:
+                    n_mult = 5 if n % (128 * 5) == 0 else (4 if n % (128 * 4) == 0 else 2)
                     emit(
                         projection,
                         pointers,
-                        lambda n=n, k=k: e8p_prefill.e8p_down_kcached.__wrapped__(
+                        lambda n=n, k=k, n_mult=n_mult: e8p_prefill.e8p_down_kcached.__wrapped__(
                             rows * top,
                             experts,
                             capacity,
                             n,
                             k,
-                            n_mult=5,
+                            n_mult=n_mult,
                             minimum_blocks=2,
                             dynamic_rows=True,
                             row_major=False,
                             merge_routed_tiles=False,
                         ),
-                        f"expert-wide-down-kc5-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
+                        f"expert-wide-down-kc{n_mult}-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
                         multiplier=top,
                         extra=(merged,),
                     )
                     emit(
                         projection,
                         pointers,
-                        lambda n=n, k=k: e8p_prefill.e8p_down_kcached.__wrapped__(
+                        lambda n=n, k=k, n_mult=n_mult: e8p_prefill.e8p_down_kcached.__wrapped__(
                             rows * top,
                             experts,
                             base_capacity,
                             n,
                             k,
-                            n_mult=5,
+                            n_mult=n_mult,
                             minimum_blocks=2,
                             dynamic_rows=True,
                             row_major=False,
                             merge_routed_tiles=True,
                         ),
-                        f"expert-down-paired-kc5-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
+                        f"expert-down-paired-kc{n_mult}-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
                         multiplier=top,
                         selection=merged,
                         extra=(suffix,),

@@ -1452,9 +1452,11 @@ __device__ __forceinline__ float orinfer_mh_wsum(float v) {
 def hc_combine_norm_fast_4m(
     M: int, H: int = 2560, streams: int = 4, eps: float = 1e-6, dynamic_rows: bool = True
 ):
-    """Vectorized uint4 HC combine + RMSNorm (4*M CTAs, 320 threads; keeps hc_inject on side stream)."""
-    if H != 2560 or streams != 4 or not 0 < eps < 1:
+    """Vectorized uint4 HC combine + RMSNorm (4*M CTAs, H//8 threads; keeps hc_inject on side stream)."""
+    if H <= 0 or H % 256 != 0 or streams != 4 or not 0 < eps < 1:
         raise ValueError("Invalid fast 4M HC combine-norm geometry")
+    threads = H // 8
+    warps = threads // 32
     m_sym = row_count(M, dynamic_rows)
 
     @T.prim_func
@@ -1466,13 +1468,13 @@ def hc_combine_norm_fast_4m(
         Output: T.Tensor((m_sym, streams, H), T.float16),
         Normed: T.Tensor((m_sym, streams, H), T.float16),
     ):
-        with T.Kernel(m_sym, streams, threads=320) as (row, b):
+        with T.Kernel(m_sym, streams, threads=threads) as (row, b):
             T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
             tid = T.get_thread_binding()
             warp = tid // 32
             lane = tid % 32
             col = tid * 8
-            wred = T.alloc_shared((10,), T.float32)
+            wred = T.alloc_shared((warps,), T.float32)
             vals = T.alloc_local((8,), T.float32)
             gate = T.call_pure_extern(
                 "float32", "orinfer_mh_sig_f16_2x", T.cast(Inject[row, b], T.float32)
@@ -1490,18 +1492,10 @@ def hc_combine_norm_fast_4m(
             if lane == 0:
                 wred[warp] = ws
             T.sync_threads()
-            tot = (
-                wred[0]
-                + wred[1]
-                + wred[2]
-                + wred[3]
-                + wred[4]
-                + wred[5]
-                + wred[6]
-                + wred[7]
-                + wred[8]
-                + wred[9]
-            )
+            tot = T.alloc_var(T.float32)
+            tot = 0.0
+            for wi in T.unroll(warps):
+                tot += wred[wi]
             inv = T.rsqrt(tot / float(H) + eps)
             T.call_extern(
                 "void",
@@ -1524,9 +1518,11 @@ def moe_combine_hc_norm_4m(
     eps: float = 1e-6,
     dynamic_rows: bool = True,
 ):
-    """Fused moe_combine + HC combine + RMSNorm (4*M CTAs, 320 threads; keeps hc_inject on side stream)."""
-    if H != 2560 or top_k <= 0 or streams != 4 or not 0 < eps < 1:
+    """Fused moe_combine + HC combine + RMSNorm (4*M CTAs, H//8 threads; keeps hc_inject on side stream)."""
+    if H <= 0 or H % 256 != 0 or top_k <= 0 or streams != 4 or not 0 < eps < 1:
         raise ValueError("Invalid fast 4M MoE+HC combine-norm geometry")
+    threads = H // 8
+    warps = threads // 32
     m_sym = row_count(M, dynamic_rows)
     slots = m_sym * top_k
 
@@ -1543,13 +1539,13 @@ def moe_combine_hc_norm_4m(
         Output: T.Tensor((m_sym, streams, H), T.float16),
         Normed: T.Tensor((m_sym, streams, H), T.float16),
     ):
-        with T.Kernel(m_sym, streams, threads=320) as (row, b):
+        with T.Kernel(m_sym, streams, threads=threads) as (row, b):
             T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
             tid = T.get_thread_binding()
             warp = tid // 32
             lane = tid % 32
             col = tid * 8
-            wred = T.alloc_shared((10,), T.float32)
+            wred = T.alloc_shared((warps,), T.float32)
             acc = T.alloc_local((8,), T.float32)
             blk = T.alloc_local((8,), T.float32)
             vals = T.alloc_local((8,), T.float32)
@@ -1591,18 +1587,10 @@ def moe_combine_hc_norm_4m(
             if lane == 0:
                 wred[warp] = ws
             T.sync_threads()
-            tot = (
-                wred[0]
-                + wred[1]
-                + wred[2]
-                + wred[3]
-                + wred[4]
-                + wred[5]
-                + wred[6]
-                + wred[7]
-                + wred[8]
-                + wred[9]
-            )
+            tot = T.alloc_var(T.float32)
+            tot = 0.0
+            for wi in T.unroll(warps):
+                tot += wred[wi]
             inv = T.rsqrt(tot / float(H) + eps)
             T.call_extern(
                 "void",
@@ -1618,9 +1606,10 @@ def moe_combine_hc_norm_4m(
 
 @orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
 def moe_combine_vec4(M: int, H: int = 2560, top_k: int = 10, dynamic_rows: bool = True):
-    """Vectorized uint4 MoE expert + gated shared expert combine (1 CTA/row, 320 threads)."""
-    if H != 2560 or top_k <= 0:
+    """Vectorized uint4 MoE expert + gated shared expert combine (1 CTA/row, H//8 threads)."""
+    if H <= 0 or H % 256 != 0 or top_k <= 0:
         raise ValueError("Invalid vectorized MoE combine geometry")
+    threads = H // 8
     m_sym = row_count(M, dynamic_rows)
     slots = m_sym * top_k
 
@@ -1633,7 +1622,7 @@ def moe_combine_vec4(M: int, H: int = 2560, top_k: int = 10, dynamic_rows: bool 
         SharedGate: T.Tensor((m_sym,), T.float16),
         SlotMap: T.Tensor((m_sym, top_k), T.int32),
     ):
-        with T.Kernel(m_sym, threads=320) as row:
+        with T.Kernel(m_sym, threads=threads) as row:
             T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
             tid = T.get_thread_binding()
             col = tid * 8

@@ -168,8 +168,17 @@ def compact_cpu(source, target, descriptor, limit):
     if file_hash(path) != identity["sha256"]:
         raise ValueError("CPU input metadata identity mismatch")
     assets = json.loads(path.read_text())
+    config_path = source / "config.json"
+    if config_path.is_file():
+        text_cfg = json.loads(config_path.read_text()).get("text_config", {})
+        embed_width = int(text_cfg.get("hidden_size", 2560))
+        ngram = int(text_cfg.get("ngram_size", 3))
+        heads = (ngram - 1) * int(text_cfg.get("heads_per_ngram", 8))
+        ple_width = int(text_cfg.get("ple_embed_dim", embed_width)) // heads
+    else:
+        embed_width, ple_width = 2560, 160
     count = 0
-    for kind, width in (("embedding", 2560), ("ple", 160)):
+    for kind, width in (("embedding", embed_width), ("ple", ple_width)):
         parts = assets[kind]
         outputs = []
         first = 0

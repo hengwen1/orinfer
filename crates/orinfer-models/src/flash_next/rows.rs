@@ -5,10 +5,13 @@ use crate::{
     model::{Manifest, Operation},
 };
 
-pub(super) fn verification(m: &mut Manifest) -> Result<()> {
+pub(super) fn verification(m: &mut Manifest, g: &super::geometry::Qwen4) -> Result<()> {
     let Some(spec) = m.mtp.clone() else {
         return Ok(());
     };
+    let hidden_bytes = 2 * g.hidden;
+    let history_bytes = (g.taps - 1) * g.conv_channels() * 2;
+    let ple_layer = g.ple_layers.first().copied();
     for plan in &spec.verification_plans {
         let n = plan.tokens;
         let width = super::plan::arena_width(n);
@@ -22,12 +25,12 @@ pub(super) fn verification(m: &mut Manifest) -> Result<()> {
             (
                 format!("M{width}_Embedding"),
                 "FlashDecode_M1_Embedding".into(),
-                n * 5120,
+                n * hidden_bytes,
             ),
             (
                 format!("M{width}_Ple"),
                 "FlashDecode_M1_Ple".into(),
-                n * 5120,
+                n * hidden_bytes,
             ),
         ] {
             ops.push(Operation::Copy {
@@ -37,23 +40,24 @@ pub(super) fn verification(m: &mut Manifest) -> Result<()> {
             });
         }
         ops.extend(m.programs["flash_decode/begin"].clone());
-        for layer in 0..48 {
-            if layer == 1 {
-                ops.extend(m.programs["flash_decode/layer1/ple"].clone());
+        for layer in 0..g.layers {
+            if Some(layer) == ple_layer {
+                ops.extend(m.programs[&format!("flash_decode/layer{layer}/ple")].clone());
                 ops.extend((0..3).map(|i| Operation::Kernel {
-                    name: { format!("causal_rows/verify/layer1/ple/k{i}") },
+                    name: { format!("causal_rows/verify/layer{layer}/ple/k{i}") },
                 }));
             }
             ops.extend(m.programs[&format!("flash_decode/layer{layer}/pre")].clone());
-            for i in 0..if layer % 4 == 3 { 20 } else { 4 } {
+            let attention = g.is_attention(layer);
+            for i in 0..if attention { 20 } else { 4 } {
                 ops.push(Operation::Kernel {
                     name: { format!("causal_rows/verify/layer{layer}/private/k{i}") },
                 });
-                if layer % 4 != 3 && i == 1 {
+                if !attention && i == 1 {
                     ops.push(Operation::Copy {
                         source: "M8_HistoryOut".into(),
                         destination: format!("State_{layer}_conv"),
-                        bytes: 61440,
+                        bytes: history_bytes,
                     });
                 }
             }

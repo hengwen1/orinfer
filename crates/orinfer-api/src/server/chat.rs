@@ -175,6 +175,7 @@ pub struct ChatCodec {
     pub asset_hashes: std::collections::BTreeMap<String, String>,
     template: Environment<'static>,
     preserves_historical_thinking: bool,
+    qwen4_reasoning_effort: bool,
     pub eos: BTreeSet<u32>,
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
@@ -271,9 +272,7 @@ impl ChatCodec {
         let boundary = (tool_format == ToolFormat::DeepSeekV41)
             .then(|| super::token_boundary::Boundary::new(&tokenizer))
             .transpose()?;
-        let template = template
-            .replace("{% generation %}", "")
-            .replace("{% endgeneration %}", "");
+        let template = strip_generation_tags(&template);
         environment
             .add_template_owned(
                 "chat",
@@ -287,9 +286,11 @@ impl ChatCodec {
             // trie instead of building it on the first constrained request.
             grammar.prepare()?;
         }
+        let qwen4_reasoning_effort =
+            tool_format == ToolFormat::Qwen && Self::probe_qwen4_reasoning_effort(&environment);
         let preserves_historical_thinking = tool_format == ToolFormat::Qwen
             && tokenizer.token_to_id("<think>").is_some()
-            && Self::probe_historical_thinking(&environment);
+            && Self::probe_historical_thinking(&environment, qwen4_reasoning_effort);
         let defaults = generation_defaults::Defaults::load(directory, &descriptor, &generation)?;
         let think_start_id = tokenizer.token_to_id("<think>");
         let think_end_id = tokenizer.token_to_id("</think>");
@@ -312,6 +313,7 @@ impl ChatCodec {
             asset_hashes,
             template: environment,
             preserves_historical_thinking,
+            qwen4_reasoning_effort,
             eos,
             think_start_id,
             think_end_id,
@@ -341,19 +343,48 @@ impl ChatCodec {
                     .map(super::token_boundary::RegionTokenizer::cache_snapshot)
             })
     }
-    fn probe_historical_thinking(environment: &Environment<'_>) -> bool {
+    fn probe_qwen4_reasoning_effort(environment: &Environment<'_>) -> bool {
+        let messages = json!([{"role":"user","content":"a"}]);
+        let Ok(template) = environment.get_template("chat") else {
+            return false;
+        };
+        let rejects_medium = template
+            .render(context! {
+                messages => Serde(&messages), tools => Serde(&[] as &[Value]),
+                add_generation_prompt => true, enable_thinking => true, thinking => true,
+                preserve_thinking => true, reasoning_effort => "medium",
+            })
+            .is_err();
+        let accepts_off = template
+            .render(context! {
+                messages => Serde(&messages), tools => Serde(&[] as &[Value]),
+                add_generation_prompt => true, enable_thinking => false, thinking => false,
+                preserve_thinking => true, reasoning_effort => "off",
+            })
+            .is_ok();
+        rejects_medium && accepts_off
+    }
+    fn probe_historical_thinking(
+        environment: &Environment<'_>,
+        qwen4_reasoning_effort: bool,
+    ) -> bool {
         let messages = json!([
             {"role":"user","content":"a"},
             {"role":"assistant","reasoning_content":"r","content":"b"},
             {"role":"user","content":"c"}
         ]);
+        let effort = if qwen4_reasoning_effort {
+            "high"
+        } else {
+            "medium"
+        };
         environment
             .get_template("chat")
             .and_then(|template| {
                 template.render(context! {
                     messages => Serde(&messages), tools => Serde(&[] as &[Value]),
                     add_generation_prompt => false, enable_thinking => true, thinking => true,
-                    preserve_thinking => true, reasoning_effort => "medium",
+                    preserve_thinking => true, reasoning_effort => effort,
                 })
             })
             .is_ok_and(|rendered| {
@@ -622,23 +653,42 @@ impl ChatCodec {
         if max_tokens == 0 {
             return Err("max_completion_tokens: Output-token limit must be positive".into());
         }
-        let effort = match request.reasoning_effort.as_deref() {
-            None | Some("high" | "xhigh" | "max") => "xhigh",
-            Some("minimal" | "low") => "low",
-            Some("medium") => "medium",
-            Some("none") => "xhigh",
-            _ => {
-                return Err(
-                    "reasoning_effort: Expected none/minimal/low/medium/high/xhigh/max".into(),
-                );
-            }
-        };
         if request.reasoning_effort.as_deref() == Some("none")
             && request.enable_thinking == Some(true)
         {
             return Err("enable_thinking: Conflicts with reasoning_effort=none".into());
         }
         let thinking = self.thinking(request);
+        let effort = if self.qwen4_reasoning_effort {
+            match request.reasoning_effort.as_deref() {
+                None | Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                    if !thinking =>
+                {
+                    "off"
+                }
+                None | Some("medium" | "high") => "high",
+                Some("xhigh" | "max") => "xhigh",
+                Some("minimal" | "low") => "low",
+                Some("none") => "off",
+                _ => {
+                    return Err(
+                        "reasoning_effort: Expected none/minimal/low/medium/high/xhigh/max".into(),
+                    );
+                }
+            }
+        } else {
+            match request.reasoning_effort.as_deref() {
+                None | Some("high" | "xhigh" | "max") => "xhigh",
+                Some("minimal" | "low") => "low",
+                Some("medium") => "medium",
+                Some("none") => "xhigh",
+                _ => {
+                    return Err(
+                        "reasoning_effort: Expected none/minimal/low/medium/high/xhigh/max".into(),
+                    );
+                }
+            }
+        };
         Ok(ValidatedRequest {
             schema,
             explicit_limit,
@@ -1244,6 +1294,42 @@ fn normalize_messages_for(mut messages: Vec<Value>, format: ToolFormat) -> Resul
         }
     }
     Ok(normalized)
+}
+
+/// Replace HuggingFace assistant-mask `{%[- ]? (end)?generation [- ]?%}` tags
+/// with equivalent Jinja comments so whitespace-trim dashes behave identically.
+fn strip_generation_tags(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("%}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = &after[..end];
+        let (left_trim, body) = match inner.strip_prefix('-') {
+            Some(s) => ("-", s),
+            None => ("", inner),
+        };
+        let (right_trim, body) = match body.strip_suffix('-') {
+            Some(s) => ("-", s),
+            None => ("", body),
+        };
+        if matches!(body.trim(), "generation" | "endgeneration") {
+            out.push_str("{#");
+            out.push_str(left_trim);
+            out.push(' ');
+            out.push_str(right_trim);
+            out.push_str("#}");
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

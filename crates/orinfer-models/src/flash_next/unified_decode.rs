@@ -64,13 +64,13 @@ pub(super) fn register(m: &mut Manifest, geometry: &super::geometry::Qwen4) -> R
             })
             .collect(),
     );
-    for layer in 0..48 {
+    for layer in 0..geometry.layers {
         m.programs.insert(
             format!("flash_decode_state/layer{layer}"),
             super::plan::section(
                 "flash_decode_state",
                 &format!("layer{layer}"),
-                if layer % 4 == 3 { 19 } else { 3 },
+                if geometry.is_attention(layer) { 19 } else { 3 },
                 None,
             ),
         );
@@ -186,7 +186,7 @@ pub(super) fn configure(
     // A single decoder is a supported packet; advertise it after mixed plans
     // are registered, since their independent head profiles start at two.
     m.batch_profiles.insert(0, 1);
-    super::rows::verification(m)?;
+    super::rows::verification(m, geometry)?;
     Ok(())
 }
 

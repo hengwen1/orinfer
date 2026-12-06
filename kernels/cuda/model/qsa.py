@@ -513,25 +513,28 @@ def selection_scatter(m: int, capacity: int, tile: int = 1024, dynamic_rows: boo
 
 
 @orin_jit
-def sparse_attention(m: int, capacity: int, splits: int = 8):
+def sparse_attention(m: int, capacity: int, splits: int = 8, heads: int = 24):
     geometry(m, capacity)
     if splits not in (1, 2, 4, 8):
         raise ValueError("Invalid QSA splits")
+    if heads <= 0 or heads % 2:
+        raise ValueError("Invalid QSA head count")
+    group = heads // 2
 
     @T.prim_func
     def main(
-        Query: T.Tensor((m, 24, 256), T.float16),
+        Query: T.Tensor((m, heads, 256), T.float16),
         K: T.Tensor((capacity, 2, 256), T.int8),
         V: T.Tensor((capacity, 2, 256), T.int8),
         KS: T.Tensor((capacity, 2, 4), T.float16),
         VS: T.Tensor((capacity, 2, 4), T.float16),
         Selected: T.Tensor((m, 2051), T.int32),
         Position: T.Tensor((1,), T.int32),
-        Max: T.Tensor((m, 24, splits), T.float32),
-        Den: T.Tensor((m, 24, splits), T.float32),
-        Out: T.Tensor((m, 24, splits, 256), T.float32),
+        Max: T.Tensor((m, heads, splits), T.float32),
+        Den: T.Tensor((m, heads, splits), T.float32),
+        Out: T.Tensor((m, heads, splits, 256), T.float32),
     ):
-        with T.Kernel(m, 24, splits, threads=128) as (row, head, split):
+        with T.Kernel(m, heads, splits, threads=128) as (row, head, split):
             products = T.alloc_fragment((16, 256), T.float32)
             scores = T.alloc_fragment((16,), T.float32)
             probs = T.alloc_fragment((16,), T.float32)
@@ -608,8 +611,8 @@ def sparse_attention(m: int, capacity: int, splits: int = 8):
                         token = Selected[row, slot]
                         if token >= 0 and token <= Position[0] + row:
                             products[i, d] = T.cast(Query[row, head, d], T.float32) * (
-                                T.cast(K[token, head // 12, d], T.float32)
-                                * T.cast(KS[token, head // 12, d // 64], T.float32)
+                                T.cast(K[token, head // group, d], T.float32)
+                                * T.cast(KS[token, head // group, d // 64], T.float32)
                             )
                 T.reduce_sum(products, scores, dim=1)
                 for i in T.Parallel(16):
@@ -632,8 +635,8 @@ def sparse_attention(m: int, capacity: int, splits: int = 8):
                         token = Selected[row, slot]
                         if token >= 0 and token <= Position[0] + row:
                             products[i, d] = probs[i] * (
-                                T.cast(V[token, head // 12, d], T.float32)
-                                * T.cast(VS[token, head // 12, d // 64], T.float32)
+                                T.cast(V[token, head // group, d], T.float32)
+                                * T.cast(VS[token, head // group, d // 64], T.float32)
                             )
                 T.reduce_sum(products, update, dim=0)
                 for d in T.Parallel(256):
@@ -656,6 +659,7 @@ def sparse_merge(
     split_size: int | None = None,
     dense_limit: int = 0,
     skip_below_limit: int = 0,
+    heads: int = 24,
 ):
 
     m = count = row_count(m, dynamic_rows)
@@ -667,13 +671,13 @@ def sparse_merge(
 
     @T.prim_func
     def main(
-        Max: T.Tensor((m, 24, splits), T.float32),
-        Den: T.Tensor((m, 24, splits), T.float32),
-        Out: T.Tensor((m, 24, splits, 256), T.float32),
-        Gate: T.Tensor((m, 24, 256), T.float16),
-        Output: T.Tensor((m, 24, 256), T.float16),
+        Max: T.Tensor((m, heads, splits), T.float32),
+        Den: T.Tensor((m, heads, splits), T.float32),
+        Out: T.Tensor((m, heads, splits, 256), T.float32),
+        Gate: T.Tensor((m, heads, 256), T.float16),
+        Output: T.Tensor((m, heads, 256), T.float16),
     ):
-        with T.Kernel(m, 24, threads=128) as (row, head):
+        with T.Kernel(m, heads, threads=128) as (row, head):
             if skip_below_limit == 0 or position[0] + count > skip_below_limit:
                 if row < count:
                     active = (

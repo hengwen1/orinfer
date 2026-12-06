@@ -238,6 +238,89 @@ fn leading_instruction_messages_are_combined_in_order() {
 }
 
 #[test]
+fn qwen4_generation_tags_and_reasoning_effort_vocabulary() {
+    assert_eq!(
+        strip_generation_tags("a\n  {%- generation -%}\n  body\n  {%- endgeneration -%}\nb"),
+        "a\n  {#- -#}\n  body\n  {#- -#}\nb"
+    );
+    assert_eq!(
+        strip_generation_tags("{% generation %}x{% endgeneration %}"),
+        "{# #}x{# #}"
+    );
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab(
+            [
+                "[UNK]", "off", "low", "high", "xhigh", "<think>", "</think>", "hi", "r", "a", "b",
+                "c",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, token)| (token.to_owned(), i as u32))
+            .collect(),
+        )
+        .unk_token("[UNK]".into())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+    let directory = std::env::temp_dir().join(format!("orinfer-qwen4-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    tokenizer
+        .save(directory.join("tokenizer.json"), false)
+        .unwrap();
+    std::fs::write(
+        directory.join("generation_config.json"),
+        r#"{"eos_token_id":0,"temperature":0.7,"top_p":0.95,"top_k":20}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("chat_template.jinja"),
+        r#"{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+{{- raise_exception('bad effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- if not enable_thinking and reasoning_effort != 'off' -%}
+{{- raise_exception('conflict') -}}
+{%- endif -%}
+{{ reasoning_effort }} {% for m in messages %}{%- generation -%}{% if m.reasoning_content %}<think> {{ m.reasoning_content }} </think> {% endif %}{{ m.content }} {%- endgeneration -%}{% endfor %}"#,
+    )
+    .unwrap();
+    let codec = ChatCodec::load(&directory).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(codec.qwen4_reasoning_effort);
+    assert!(codec.preserves_historical_thinking);
+    for (extra, expected_effort_id) in [
+        (json!({"reasoning_effort":"none"}), 1u32),
+        (json!({"enable_thinking":false}), 1u32),
+        (json!({"reasoning_effort":"low"}), 2u32),
+        (json!({"reasoning_effort":"medium"}), 3u32),
+        (json!({"reasoning_effort":"high"}), 3u32),
+        (json!({"reasoning_effort":"xhigh"}), 4u32),
+    ] {
+        let mut body = json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 8,
+            "seed": 20261002
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let req: ChatRequest = serde_json::from_value(body).unwrap();
+        let prepared = codec
+            .prepare(
+                req,
+                "qwen4",
+                64,
+                None,
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        assert_eq!(prepared.input[0], expected_effort_id);
+    }
+}
+
+#[test]
 #[ignore = "Needs local checkpoint and Transformers-generated reference cases"]
 fn checkpoint_matches_reference_tokens() {
     let directory = std::env::var("ORINFER_TOKENIZER_DIR").expect("ORINFER_TOKENIZER_DIR");
